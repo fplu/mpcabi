@@ -1,0 +1,179 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "dev",
+      "displayName": "Developer build",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MPCABI_BUILD_TESTS": "ON",
+        "MPCABI_BUILD_EXAMPLES": "ON",
+        "MPCABI_FORCE_GTEST_SHIM": "ON"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Release build",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "MPCABI_BUILD_TESTS": "ON",
+        "MPCABI_BUILD_EXAMPLES": "ON",
+        "MPCABI_FORCE_GTEST_SHIM": "ON"
+      }
+    },
+    {
+      "name": "clang",
+      "displayName": "Clang developer build",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "MPCABI_BUILD_TESTS": "ON",
+        "MPCABI_BUILD_EXAMPLES": "ON",
+        "MPCABI_FORCE_GTEST_SHIM": "ON"
+      }
+    },
+    {
+      "name": "userfaultfd",
+      "displayName": "Linux userfaultfd fault backend",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/userfaultfd",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MPCABI_BUILD_TESTS": "ON",
+        "MPCABI_BUILD_EXAMPLES": "ON",
+        "MPCABI_FORCE_GTEST_SHIM": "ON",
+        "MPCABI_LINUX_FAULT_BACKEND": "userfaultfd"
+      }
+    },
+    {
+      "name": "signal",
+      "displayName": "Linux signal fault backend fallback",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/signal",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MPCABI_BUILD_TESTS": "ON",
+        "MPCABI_BUILD_EXAMPLES": "ON",
+        "MPCABI_FORCE_GTEST_SHIM": "ON",
+        "MPCABI_LINUX_FAULT_BACKEND": "signal"
+      }
+    },
+    {
+      "name": "asan-ubsan",
+      "displayName": "Address/undefined sanitizer build",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/asan-ubsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "MPCABI_BUILD_TESTS": "ON",
+        "MPCABI_BUILD_EXAMPLES": "ON",
+        "MPCABI_FORCE_GTEST_SHIM": "ON"
+      }
+    },
+    {
+      "name": "coverage",
+      "displayName": "Coverage build",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/coverage",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MPCABI_BUILD_TESTS": "ON",
+        "MPCABI_BUILD_EXAMPLES": "OFF",
+        "MPCABI_FORCE_GTEST_SHIM": "ON",
+        "MPCABI_ENABLE_COVERAGE": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "clang",
+      "configurePreset": "clang"
+    },
+    {
+      "name": "userfaultfd",
+      "configurePreset": "userfaultfd"
+    },
+    {
+      "name": "signal",
+      "configurePreset": "signal"
+    },
+    {
+      "name": "asan-ubsan",
+      "configurePreset": "asan-ubsan"
+    },
+    {
+      "name": "coverage",
+      "configurePreset": "coverage"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clang",
+      "configurePreset": "clang",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "userfaultfd",
+      "configurePreset": "userfaultfd",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "signal",
+      "configurePreset": "signal",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "asan-ubsan",
+      "configurePreset": "asan-ubsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "coverage",
+      "configurePreset": "coverage",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

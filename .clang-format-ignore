@@ -1,0 +1,4 @@
+build*/
+install*/
+third_party/
+tests/gtest_shim/

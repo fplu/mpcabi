@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.compiler }} ${{ matrix.build_type }} ${{ matrix.backend }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        build_type: [Debug, Release]
+        backend: [signal]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select compiler
+        shell: bash
+        run: |
+          if [ "${{ matrix.compiler }}" = gcc ]; then
+            echo CC=gcc >> "$GITHUB_ENV"
+            echo CXX=g++ >> "$GITHUB_ENV"
+          else
+            echo CC=clang >> "$GITHUB_ENV"
+            echo CXX=clang++ >> "$GITHUB_ENV"
+          fi
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DMPCABI_FORCE_GTEST_SHIM=ON -DMPCABI_LINUX_FAULT_BACKEND=${{ matrix.backend }} -DMPCABI_BUILD_TESTS=ON -DMPCABI_BUILD_EXAMPLES=ON -DMPCABI_INSTALL=ON
+      - name: Build
+        run: cmake --build build --parallel 2
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 120
+      - name: RPC constrained native stack regression
+        if: matrix.compiler == 'gcc' && matrix.build_type == 'Release'
+        shell: bash
+        run: |
+          ulimit -s 1024
+          ctest --test-dir build --output-on-failure --timeout 120 -R '^mpcabi_rpc_tests$'
+      - name: Install
+        run: cmake --install build --prefix "$PWD/install"
+
+  linux-userfaultfd-build:
+    name: Linux userfaultfd build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMPCABI_FORCE_GTEST_SHIM=ON -DMPCABI_LINUX_FAULT_BACKEND=userfaultfd -DMPCABI_BUILD_TESTS=ON -DMPCABI_BUILD_EXAMPLES=ON
+      - run: cmake --build build --parallel 2
+      - run: ctest --test-dir build --output-on-failure --timeout 120
+
+  sanitizers:
+    name: Linux sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure ASan+UBSan
+        env:
+          CXXFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer
+          LDFLAGS: -fsanitize=address,undefined
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DMPCABI_FORCE_GTEST_SHIM=ON -DMPCABI_LINUX_FAULT_BACKEND=signal -DMPCABI_BUILD_TESTS=ON -DMPCABI_BUILD_EXAMPLES=ON
+      - name: Build
+        run: cmake --build build --parallel 2
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build --output-on-failure --timeout 120
+
+  windows:
+    name: Windows MSVC
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Full MSVC validation
+        shell: powershell
+        run: ./scripts/run-windows-full-tests.ps1 -SourceDir . -StressRuns 10 -CTestTimeoutSeconds 180
