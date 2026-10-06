@@ -1,0 +1,18 @@
+mpcabi 0.17.2 on WSL2 Ubuntu 26.04 (kernel 6.18), GCC 15.2 and Clang 21.1, Debug, vm.unprivileged_userfaultfd = 0.
+
+As the normal user (unprivileged userfaultfd refused):
+  gcc/clang x userfaultfd/signal: 9/9 CTest suites pass. The raw-pointer heap tests on the userfaultfd backend
+  return early (backend unavailable) and the shim reports them PASSED, so the default backend is not exercised.
+
+As root (userfaultfd permitted), gcc userfaultfd build:
+  mpcabi_heap_tests FAILED:
+    SharedHeap.InstallsFaultMappingGuardWhenBackendIsAvailable: EXPECT_TRUE failed
+    SharedHeap.MultipleFaultMappingGuardsRemainIndependentlyInstalled: EXPECT_TRUE failed
+  mpcabi_multiprocess_tests FAILED:
+    MultiprocessFaultMapping.MapsCommittedHeapSegmentOnFault: "fault mapped value mismatch expected=73 actual=0"
+    (a lazily mapped segment reads private zero pages instead of the shared data).
+
+Timing: mpcabi_rpc_tests 2.6 s on Linux vs 31-36 s on Windows (1 ms polling sleep is ~15 ms on Windows).
+
+How to run as root for userfaultfd checks: wsl.exe -d Ubuntu-26.04 -u root -- bash -c "cd <build> && ctest ..."
+Normal user: wsl.exe -d Ubuntu-26.04 -u user -- ...

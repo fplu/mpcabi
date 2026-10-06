@@ -1,0 +1,136 @@
+From 1fb8406e5620dd0737e25071c5ef7f1ccbd0dcdd Mon Sep 17 00:00:00 2001
+From: Plumerault <rdlab@unveil-instruments.com>
+Date: Tue, 6 Oct 2026 16:14:08 +0200
+Subject: [PATCH 12/15] Make the transport ABI marker follow the configured
+ layout
+
+Opening a shared object now maps all of it and accepts larger objects,
+so the exact-size check that used to keep a peer built with other limits
+away is gone. AbiMarker is now an FNV-1a hash of the configured values
+that change the listener and channel layouts; the channel already checks
+it, and the listener now stores and checks it too.
+
+---
+ include/mpcabi/rpc/limits.hpp   | 25 +++++++++++++++++++++++--
+ include/mpcabi/rpc/listener.hpp | 13 +++++++++----
+ tests/test_rpc.cpp              | 21 +++++++++++++++++++++
+ 3 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/include/mpcabi/rpc/limits.hpp b/include/mpcabi/rpc/limits.hpp
+index 383d60d..d337a7f 100644
+--- a/include/mpcabi/rpc/limits.hpp
++++ b/include/mpcabi/rpc/limits.hpp
+@@ -78,8 +78,29 @@ namespace mpcabi
+     /// Wire protocol version expected by both peers. Version 5 carries the configurable name and table sizes.
+     static constexpr std::uint32_t ProtocolVersion = 5U;
+ 
+-    /// ABI marker used during channel validation.
+-    static constexpr std::uint32_t AbiMarker = 0x01020304U;
++    namespace detail
++    {
++        /// FNV-1a step over the eight bytes of `value`.
++        constexpr std::uint32_t mixLayoutValue(std::uint32_t hash, const std::uint64_t value) noexcept
++        {
++            for (unsigned int shift = 0U; shift < 64U; shift += 8U)
++            {
++                hash ^= static_cast<std::uint32_t>((value >> shift) & 0xFFU);
++                hash *= 16777619U;
++            }
++            return hash;
++        }
++    } // namespace detail
++
++    /// Marker stored in the listener and channel objects. It changes with every configured value that changes their
++    /// layout, so peers built with different limits refuse each other instead of misreading each other's memory.
++    static constexpr std::uint32_t AbiMarker = detail::mixLayoutValue(
++        detail::mixLayoutValue(
++            detail::mixLayoutValue(
++                detail::mixLayoutValue(detail::mixLayoutValue(2166136261U, MaxStackBytes), MaxFunctionNameBytes),
++                MaxEndpointNameBytes),
++            MaxCallbackTypeNameBytes),
++        MaxCallbackPointerCopyCount);
+ 
+     /// Default timeout used only during listener/session initialization handshakes.
+     static constexpr std::uint32_t DefaultHandshakeTimeoutMs = 10000U;
+diff --git a/include/mpcabi/rpc/listener.hpp b/include/mpcabi/rpc/listener.hpp
+index e5e1193..987915f 100644
+--- a/include/mpcabi/rpc/listener.hpp
++++ b/include/mpcabi/rpc/listener.hpp
+@@ -68,6 +68,8 @@ namespace mpcabi
+         /// Listener layout version.
+         std::atomic<std::uint32_t> protocolVersion;
+ 
++        /// AbiMarker of the creator; the layout of the slots depends on the configured limits.
++        std::atomic<std::uint32_t> abiMarker;
+         /// Process-shared mutex protecting slot allocation and accept.
+         thread::legacy::SharedPriorityMutexWord mutex;
+ 
+@@ -188,6 +190,7 @@ namespace mpcabi
+     {
+         new (&state.magic) std::atomic<std::uint32_t>{0U};
+         new (&state.protocolVersion) std::atomic<std::uint32_t>{ProtocolVersion};
++        new (&state.abiMarker) std::atomic<std::uint32_t>{AbiMarker};
+         thread::legacy::prepareSharedPriorityMutexWordStorage(state.mutex);
+         thread::legacy::prepareSharedConditionVariableWordStorage(state.requestCondition);
+         thread::legacy::prepareSharedConditionVariableWordStorage(state.acceptedCondition);
+@@ -362,9 +365,10 @@ namespace mpcabi
+                 os::acquireSharedInitialization(state_->initState, state_->magic, ListenerMagic);
+             if (role == os::SharedInitializationRole::Opener)
+             {
+-                if (state_->protocolVersion.load(std::memory_order_acquire) != ProtocolVersion)
++                if ((state_->protocolVersion.load(std::memory_order_acquire) != ProtocolVersion) ||
++                    (state_->abiMarker.load(std::memory_order_acquire) != AbiMarker))
+                 {
+-                    throw TransportError{"listener protocol version mismatch"};
++                    throw TransportError{"listener protocol version or configured limits mismatch"};
+                 }
+                 return;
+             }
+@@ -544,9 +548,10 @@ namespace mpcabi
+                 if (os::isSharedInitializationReady(current) &&
+                     (state_->magic.load(std::memory_order_acquire) == ListenerMagic))
+                 {
+-                    if (state_->protocolVersion.load(std::memory_order_acquire) != ProtocolVersion)
++                    if ((state_->protocolVersion.load(std::memory_order_acquire) != ProtocolVersion) ||
++                        (state_->abiMarker.load(std::memory_order_acquire) != AbiMarker))
+                     {
+-                        throw TransportError{"listener protocol version mismatch"};
++                        throw TransportError{"listener protocol version or configured limits mismatch"};
+                     }
+                     return;
+                 }
+diff --git a/tests/test_rpc.cpp b/tests/test_rpc.cpp
+index 762f8da..3e821e3 100644
+--- a/tests/test_rpc.cpp
++++ b/tests/test_rpc.cpp
+@@ -889,6 +889,27 @@ TEST(Rpc, RejectsChannelProtocolVersionMismatch)
+     EXPECT_THROW(mpcabi::SharedChannel second(endpoint, 2U, mpcabi::ChannelSide::Client), mpcabi::TransportError);
+ }
+ 
++TEST(Rpc, RejectsPeersBuiltWithOtherLimits)
++{
++    // Opening maps whole objects and accepts larger ones, so the layout marker is what keeps a build with other
++    // limits from misreading the listener and the channel.
++    const std::string endpoint = endpointName("abi_marker_mismatch");
++    mpcabi::SharedChannel first{endpoint, 2U, mpcabi::ChannelSide::Server};
++    mpcabi::os::SharedMemory memory = mpcabi::os::SharedMemory::openExisting(endpoint, sizeof(mpcabi::ChannelState));
++    static_cast<mpcabi::ChannelState*>(memory.data())
++        ->abiMarker.store(mpcabi::AbiMarker ^ 1U, std::memory_order_release);
++    EXPECT_THROW(mpcabi::SharedChannel second(endpoint, 2U, mpcabi::ChannelSide::Client), mpcabi::TransportError);
++
++    const std::string listenerEndpoint = endpointName("listener_abi_marker_mismatch");
++    mpcabi::Listener listener{listenerEndpoint.c_str(), mpcabi::DefaultQueueMessageCount};
++    mpcabi::os::SharedMemory listenerMemory =
++        mpcabi::os::SharedMemory::openExisting(listenerEndpoint + ".listener", sizeof(mpcabi::ListenerState));
++    static_cast<mpcabi::ListenerState*>(listenerMemory.data())
++        ->abiMarker.store(mpcabi::AbiMarker ^ 1U, std::memory_order_release);
++    EXPECT_THROW(static_cast<void>(mpcabi::Rpc::connect(listenerEndpoint.c_str(), mpcabi::UseTypes<>{},
++                                                        mpcabi::HandshakeTimeout{std::chrono::milliseconds{500}})),
++                 mpcabi::TransportError);
++}
+ 
+ TEST(Rpc, RuntimeStopCanBeRequestedConcurrently)
+ {
+-- 
+2.54.0.windows.1
+

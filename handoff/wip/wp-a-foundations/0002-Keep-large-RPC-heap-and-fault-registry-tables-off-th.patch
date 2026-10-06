@@ -1,0 +1,934 @@
+From fcf0effb9cb6c39f4cfb39d7aae1936406e2b8ca Mon Sep 17 00:00:00 2001
+From: Plumerault <rdlab@unveil-instruments.com>
+Date: Tue, 6 Oct 2026 14:53:56 +0200
+Subject: [PATCH 02/15] Keep large RPC, heap and fault-registry tables off the
+ native stack
+
+FunctionCollection, TypeRegistry, CallbackStore, the runtime callback
+tables, per-thread frames and leases, Remote registrations and resetters,
+SharedHeap segment mappings and the per-heap segment state of the fault
+registry now live in heap storage. Tables that other threads may read
+while they grow are allocated in full once and never reallocated.
+Limits are unchanged; this prepares the larger configurable defaults.
+
+---
+ include/mpcabi/heap/limits.hpp             |  3 +
+ include/mpcabi/heap/shared_heap.hpp        |  8 +-
+ include/mpcabi/rpc/callback.hpp            | 14 +++-
+ include/mpcabi/rpc/function_collection.hpp | 21 +++--
+ include/mpcabi/rpc/remote.hpp              | 81 +++++++++----------
+ include/mpcabi/rpc/runtime.hpp             | 48 +++++++-----
+ include/mpcabi/rpc/traits.hpp              | 54 +++++++++----
+ src/heap/fault_mapping_registry.cpp        | 90 +++++++++++++++-------
+ src/heap/shared_heap.cpp                   | 20 ++---
+ src/os/linux/fault_mapping_userfaultfd.cpp |  2 +-
+ tests/test_heap_posix.cpp                  |  2 +-
+ 11 files changed, 210 insertions(+), 133 deletions(-)
+
+diff --git a/include/mpcabi/heap/limits.hpp b/include/mpcabi/heap/limits.hpp
+index 6b4a4f2..8122212 100644
+--- a/include/mpcabi/heap/limits.hpp
++++ b/include/mpcabi/heap/limits.hpp
+@@ -18,6 +18,9 @@ namespace mpcabi::heap
+     /// Maximum number of bytes in one heap name including the terminating null byte.
+     constexpr std::size_t MaxHeapNameBytes = 96U;
+ 
++    /// Maximum number of raw-pointer heaps registered for fault mapping in one process at a time.
++    constexpr std::size_t MaxFaultMappedHeaps = 16U;
++
+     /// Magic value used to identify a shared heap control block.
+     constexpr std::uint64_t HeapControlMagic = UINT64_C(0x4D50434845415031);
+ 
+diff --git a/include/mpcabi/heap/shared_heap.hpp b/include/mpcabi/heap/shared_heap.hpp
+index 30c553a..5c65285 100644
+--- a/include/mpcabi/heap/shared_heap.hpp
++++ b/include/mpcabi/heap/shared_heap.hpp
+@@ -18,6 +18,7 @@
+ #include <mpcabi/thread/shared_sync.hpp>
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
+ namespace mpcabi::heap
+ {
+@@ -122,8 +123,7 @@ namespace mpcabi::heap
+ 
+       private:
+         /// Creates a mapped heap handle from a control mapping.
+-        SharedHeap(const char* name, os::SharedMemory controlMemory, HeapControlBlock* control,
+-                   bool ownsStorage) noexcept;
++        SharedHeap(const char* name, os::SharedMemory controlMemory, HeapControlBlock* control, bool ownsStorage);
+ 
+         /// Validates heap creation parameters.
+         static void validateCreateParameters(std::size_t reservedBytes, std::size_t segmentBytes,
+@@ -182,8 +182,8 @@ namespace mpcabi::heap
+         /// True when this process owns the heap object lifetime and may create additional segments.
+         bool ownsStorage_;
+ 
+-        /// Mapped heap segments.
+-        std::array<os::SharedMemory, MaxHeapSegmentCount> segments_;
++        /// Mapped heap segments, MaxHeapSegmentCount entries for a mapped heap and none for an empty handle.
++        std::vector<os::SharedMemory> segments_;
+     };
+ 
+     /// Owns a server-side shared heap whose raw pointers are valid in every attached process.
+diff --git a/include/mpcabi/rpc/callback.hpp b/include/mpcabi/rpc/callback.hpp
+index 279194a..f58478d 100644
+--- a/include/mpcabi/rpc/callback.hpp
++++ b/include/mpcabi/rpc/callback.hpp
+@@ -26,6 +26,7 @@
+ #include <tuple>
+ #include <type_traits>
+ #include <utility>
++#include <vector>
+ 
+ namespace mpcabi
+ {
+@@ -530,6 +531,10 @@ namespace mpcabi
+       private:
+         CallbackObject& freeObject()
+         {
++            if (objects_.empty())
++            {
++                objects_.resize(MaxCallbackObjectCount);
++            }
+             for (CallbackObject& object : objects_)
+             {
+                 if (!object.active && !object.releasePending && (object.dispatchCount == 0U))
+@@ -554,6 +559,10 @@ namespace mpcabi
+ 
+         CallbackBinding& freeBinding()
+         {
++            if (bindings_.empty())
++            {
++                bindings_.resize(MaxCallbackBindingCount);
++            }
+             for (CallbackBinding& binding : bindings_)
+             {
+                 if (!binding.active)
+@@ -653,8 +662,9 @@ namespace mpcabi
+             }
+         }
+ 
+-        std::array<CallbackBinding, MaxCallbackBindingCount> bindings_;
+-        std::array<CallbackObject, MaxCallbackObjectCount> objects_;
++        // Both tables are allocated in full on first use and never resized afterwards.
++        std::vector<CallbackBinding> bindings_;
++        std::vector<CallbackObject> objects_;
+         CallbackObjectId nextObjectId_;
+     };
+ 
+diff --git a/include/mpcabi/rpc/function_collection.hpp b/include/mpcabi/rpc/function_collection.hpp
+index fff7471..2048442 100644
+--- a/include/mpcabi/rpc/function_collection.hpp
++++ b/include/mpcabi/rpc/function_collection.hpp
+@@ -17,6 +17,7 @@
+ #include <tuple>
+ #include <type_traits>
+ #include <utility>
++#include <vector>
+ 
+ namespace mpcabi
+ {
+@@ -45,11 +46,11 @@ namespace mpcabi
+     {
+       public:
+         /// Creates an empty function collection.
+-        FunctionCollection() noexcept : registry_{}, entries_{}, count_{0U} {}
++        FunctionCollection() noexcept : registry_{}, entries_{} {}
+ 
+         /// Creates a collection and initializes all declared IPC types.
+         template <typename... TTypes>
+-        explicit FunctionCollection(UseTypes<TTypes...> types) : registry_{}, entries_{}, count_{0U}
++        explicit FunctionCollection(UseTypes<TTypes...> types) : registry_{}, entries_{}
+         {
+             registry_.initialize(types);
+         }
+@@ -68,7 +69,7 @@ namespace mpcabi
+             {
+                 throw RpcError{"function pointer is null"};
+             }
+-            if (count_ >= MaxFunctionCount)
++            if (entries_.size() >= MaxFunctionCount)
+             {
+                 throw RpcError{"too many bound functions"};
+             }
+@@ -81,8 +82,7 @@ namespace mpcabi
+             entry.function = detail::encodeFunctionPointer(function);
+             entry.dispatch = &dispatchFunction<TFunction>;
+             entry.active = true;
+-            entries_[count_] = entry;
+-            ++count_;
++            entries_.push_back(entry);
+         }
+ 
+         /// Dispatches a registered function by name.
+@@ -108,7 +108,7 @@ namespace mpcabi
+         /// Returns true when an active function already uses this name.
+         bool containsName(const char* const name) const noexcept
+         {
+-            for (std::size_t index = 0U; index < count_; ++index)
++            for (std::size_t index = 0U; index < entries_.size(); ++index)
+             {
+                 if (entries_[index].active &&
+                     (std::strncmp(entries_[index].name.data(), name, MaxFunctionNameBytes) == 0))
+@@ -122,7 +122,7 @@ namespace mpcabi
+         /// Finds a function entry by name.
+         const FunctionEntry& find(const char* const name) const
+         {
+-            for (std::size_t index = 0U; index < count_; ++index)
++            for (std::size_t index = 0U; index < entries_.size(); ++index)
+             {
+                 if (entries_[index].active &&
+                     (std::strncmp(entries_[index].name.data(), name, MaxFunctionNameBytes) == 0))
+@@ -169,11 +169,8 @@ namespace mpcabi
+         /// Registry containing initialized IPC type metadata.
+         TypeRegistry registry_;
+ 
+-        /// Fixed function table.
+-        std::array<FunctionEntry, MaxFunctionCount> entries_;
+-
+-        /// Number of active function entries.
+-        std::size_t count_;
++        /// Bound functions, at most MaxFunctionCount.
++        std::vector<FunctionEntry> entries_;
+     };
+ 
+ } // namespace mpcabi
+diff --git a/include/mpcabi/rpc/remote.hpp b/include/mpcabi/rpc/remote.hpp
+index ddc9a8b..97fc197 100644
+--- a/include/mpcabi/rpc/remote.hpp
++++ b/include/mpcabi/rpc/remote.hpp
+@@ -160,8 +160,7 @@ namespace mpcabi
+         template <typename... TTypes>
+         Remote(const char* const endpoint, UseTypes<TTypes...> types,
+                const HandshakeTimeout handshakeTimeout = HandshakeTimeout{})
+-            : registry_{}, runtime_{}, resetters_{}, resetterCount_{0U}, callbackRegistrations_{},
+-              callbackRegistrationsMutex_{}
++            : registry_{}, runtime_{}, resetters_{}, callbackRegistrations_{}, callbackRegistrationsMutex_{}
+         {
+             registry_.initialize(types);
+             ClientConnector connector{endpoint, handshakeTimeout};
+@@ -181,17 +180,16 @@ namespace mpcabi
+ 
+         /// Moves a remote connection.
+         Remote(Remote&& other) noexcept
+-            : registry_{other.registry_}, runtime_{std::move(other.runtime_)}, resetters_{other.resetters_},
+-              resetterCount_{other.resetterCount_}, callbackRegistrations_{other.callbackRegistrations_},
++            : registry_{std::move(other.registry_)}, runtime_{std::move(other.runtime_)},
++              resetters_{std::move(other.resetters_)}, callbackRegistrations_{std::move(other.callbackRegistrations_)},
+               callbackRegistrationsMutex_{}
+         {
+             if (runtime_ != nullptr)
+             {
+                 runtime_->rebindRegistry(registry_);
+             }
+-            other.resetters_ = {};
+-            other.resetterCount_ = 0U;
+-            other.callbackRegistrations_ = {};
++            other.resetters_.clear();
++            other.callbackRegistrations_.clear();
+         }
+ 
+         /// Move-assigns a remote connection.
+@@ -200,18 +198,16 @@ namespace mpcabi
+             if (this != &other)
+             {
+                 close();
+-                registry_ = other.registry_;
++                registry_ = std::move(other.registry_);
+                 runtime_ = std::move(other.runtime_);
+-                resetters_ = other.resetters_;
+-                resetterCount_ = other.resetterCount_;
+-                callbackRegistrations_ = other.callbackRegistrations_;
++                resetters_ = std::move(other.resetters_);
++                callbackRegistrations_ = std::move(other.callbackRegistrations_);
+                 if (runtime_ != nullptr)
+                 {
+                     runtime_->rebindRegistry(registry_);
+                 }
+-                other.resetters_ = {};
+-                other.resetterCount_ = 0U;
+-                other.callbackRegistrations_ = {};
++                other.resetters_.clear();
++                other.callbackRegistrations_.clear();
+             }
+             return *this;
+         }
+@@ -417,24 +413,23 @@ namespace mpcabi
+             bool active = false;
+         };
+ 
+-        static constexpr std::size_t MaxRemoteFunctionPointerBindings = 32U;
++        static constexpr std::size_t MaxRemoteFunctionPointerBindings = MaxFunctionCount;
+ 
+         void rememberResetter(const RemoteFunctionResetter resetter, const std::uint64_t token)
+         {
+-            for (std::size_t index = 0U; index < resetterCount_; ++index)
++            for (RemoteFunctionBinding& binding : resetters_)
+             {
+-                if (resetters_[index].resetter == resetter)
++                if (binding.resetter == resetter)
+                 {
+-                    resetters_[index].token = token;
++                    binding.token = token;
+                     return;
+                 }
+             }
+-            if (resetterCount_ >= resetters_.size())
++            if (resetters_.size() >= MaxRemoteFunctionPointerBindings)
+             {
+                 throw RpcError{"too many remote function pointer bindings"};
+             }
+-            resetters_[resetterCount_] = RemoteFunctionBinding{resetter, token};
+-            ++resetterCount_;
++            resetters_.push_back(RemoteFunctionBinding{resetter, token});
+         }
+ 
+         template <typename THandler>
+@@ -469,6 +464,10 @@ namespace mpcabi
+                                                   const CallbackDescriptor descriptor,
+                                                   const MaterializedCallback materialized)
+         {
++            if (callbackRegistrations_.empty())
++            {
++                callbackRegistrations_.resize(MaxCallbackObjectCount);
++            }
+             for (CallbackRegistration& registration : callbackRegistrations_)
+             {
+                 if (!registration.active)
+@@ -543,41 +542,37 @@ namespace mpcabi
+             {
+                 return;
+             }
+-            std::array<CallbackRegistration, MaxCallbackObjectCount> released{};
+-            std::size_t releasedCount = 0U;
++            std::vector<CallbackRegistration> released{};
+             {
+                 const thread::LocalMutexGuard guard{callbackRegistrationsMutex_};
+-                for (CallbackRegistration& registration : callbackRegistrations_)
++                released.swap(callbackRegistrations_);
++                for (CallbackRegistration& registration : released)
+                 {
+-                    if (registration.active)
++                    if (registration.active && (registration.ownerCount != nullptr))
+                     {
+-                        if (registration.ownerCount != nullptr)
+-                        {
+-                            registration.ownerCount->store(0U, std::memory_order_release);
+-                        }
+-                        released[releasedCount] = registration;
+-                        ++releasedCount;
+-                        registration = CallbackRegistration{};
++                        registration.ownerCount->store(0U, std::memory_order_release);
+                     }
+                 }
+             }
+-            for (std::size_t index = 0U; index < releasedCount; ++index)
++            for (const CallbackRegistration& registration : released)
+             {
+-                releaseCallbackRegistration(released[index]);
++                if (registration.active)
++                {
++                    releaseCallbackRegistration(registration);
++                }
+             }
+         }
+ 
+         void resetFunctionPointers() noexcept
+         {
+-            for (std::size_t index = resetterCount_; index > 0U; --index)
++            for (std::size_t index = resetters_.size(); index > 0U; --index)
+             {
+                 if (resetters_[index - 1U].resetter != nullptr)
+                 {
+                     resetters_[index - 1U].resetter(resetters_[index - 1U].token);
+                 }
+-                resetters_[index - 1U] = RemoteFunctionBinding{};
+             }
+-            resetterCount_ = 0U;
++            resetters_.clear();
+         }
+ 
+         /// Type registry used by this connection.
+@@ -586,14 +581,12 @@ namespace mpcabi
+         /// Client-side session runtime.
+         std::unique_ptr<Runtime> runtime_;
+ 
+-        /// Function-pointer trampoline resetters owned by this connection.
+-        std::array<RemoteFunctionBinding, MaxRemoteFunctionPointerBindings> resetters_;
+-
+-        /// Number of active trampoline resetters.
+-        std::size_t resetterCount_;
++        /// Function-pointer trampoline resetters owned by this connection, at most MaxRemoteFunctionPointerBindings.
++        std::vector<RemoteFunctionBinding> resetters_;
+ 
+-        /// Callback registrations owned by this remote.
+-        std::array<CallbackRegistration, MaxCallbackObjectCount> callbackRegistrations_;
++        /// Callback registrations owned by this remote. Allocated in full (MaxCallbackObjectCount entries) on first
++        /// registration under callbackRegistrationsMutex_.
++        std::vector<CallbackRegistration> callbackRegistrations_;
+ 
+         /// Protects callback registration lookup and ownership counters.
+         thread::LocalMutex callbackRegistrationsMutex_;
+diff --git a/include/mpcabi/rpc/runtime.hpp b/include/mpcabi/rpc/runtime.hpp
+index dda0839..83f3b38 100644
+--- a/include/mpcabi/rpc/runtime.hpp
++++ b/include/mpcabi/rpc/runtime.hpp
+@@ -11,6 +11,7 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <cstring>
++#include <deque>
+ #include <memory>
+ #include <mpcabi/detail/last_error.hpp>
+ #include <mpcabi/detail/object_representation.hpp>
+@@ -50,11 +51,8 @@ namespace mpcabi
+         /// Conversation id.
+         ConversationId conversationId;
+ 
+-        /// Leases owned by this frame.
+-        std::array<CallbackLease, MaxCallbackSlotCount> leases;
+-
+-        /// Number of active leases.
+-        std::size_t leaseCount;
++        /// Leases owned by this frame, at most MaxCallbackSlotCount.
++        std::vector<CallbackLease> leases;
+     };
+ 
+     /// Stores one known parent relation for descendant checks.
+@@ -624,8 +622,9 @@ namespace mpcabi
+             /// Runtime owner token. Expiration allows lazy pruning from long-lived threads.
+             std::weak_ptr<const RuntimeThreadStateOwner> owner;
+ 
+-            /// Local frame stack for this user thread.
+-            std::array<LocalFrame, MaxFrameDepth> frames{};
++            /// Local frame stack for this user thread, grown on demand up to MaxFrameDepth. A deque keeps frame
++            /// references valid while nested calls push further frames.
++            std::deque<LocalFrame> frames{};
+ 
+             /// Current local frame depth for this user thread.
+             std::size_t frameDepth = 0U;
+@@ -752,6 +751,10 @@ namespace mpcabi
+                     return;
+                 }
+             }
++            if (materializedCallbackExports_.empty())
++            {
++                materializedCallbackExports_.resize(MaxCallbackObjectCount);
++            }
+             for (MaterializedCallbackExport& entry : materializedCallbackExports_)
+             {
+                 if (!entry.active)
+@@ -835,6 +838,10 @@ namespace mpcabi
+                     return;
+                 }
+             }
++            if (callbackFunctionPairs_.empty())
++            {
++                callbackFunctionPairs_.resize(MaxCallbackObjectCount);
++            }
+             for (CallbackFunctionPair& entry : callbackFunctionPairs_)
+             {
+                 if (!entry.active)
+@@ -894,11 +901,15 @@ namespace mpcabi
+             {
+                 throw RpcError{"maximum frame depth exceeded"};
+             }
++            if (state.frames.size() <= state.frameDepth)
++            {
++                state.frames.emplace_back();
++            }
+             recordParent(frame, parent);
+             LocalFrame& localFrame = state.frames[state.frameDepth];
+             localFrame.frameId = frame;
+             localFrame.conversationId = conversation;
+-            localFrame.leaseCount = 0U;
++            localFrame.leases.clear();
+             ++state.frameDepth;
+         }
+ 
+@@ -912,11 +923,11 @@ namespace mpcabi
+             }
+             LocalFrame& localFrame = state.frames[state.frameDepth - 1U];
+             const thread::LocalMutexGuard guard{callbacksMutex_};
+-            for (std::size_t index = 0U; index < localFrame.leaseCount; ++index)
++            for (const CallbackLease& lease : localFrame.leases)
+             {
+-                callbacks_.releaseSlot(localFrame.leases[index].typeId, localFrame.leases[index].slotIndex);
++                callbacks_.releaseSlot(lease.typeId, lease.slotIndex);
+             }
+-            localFrame.leaseCount = 0U;
++            localFrame.leases.clear();
+             --state.frameDepth;
+             forgetParent(frame);
+         }
+@@ -947,12 +958,11 @@ namespace mpcabi
+         void addLeaseToCurrentFrame(const CallbackTypeId typeId, const CallbackSlotIndex slotIndex)
+         {
+             LocalFrame& frame = currentFrame();
+-            if (frame.leaseCount >= frame.leases.size())
++            if (frame.leases.size() >= MaxCallbackSlotCount)
+             {
+                 throw CallbackError{"too many callback leases in frame"};
+             }
+-            frame.leases[frame.leaseCount] = CallbackLease{typeId, slotIndex};
+-            ++frame.leaseCount;
++            frame.leases.push_back(CallbackLease{typeId, slotIndex});
+         }
+ 
+         /// Waits for a return message and dispatches legal nested requests.
+@@ -1432,11 +1442,13 @@ namespace mpcabi
+         /// Callback objects and slot bindings.
+         CallbackStore callbacks_;
+ 
+-        /// Local materialized callback pointers that should re-export their original descriptor.
+-        std::array<MaterializedCallbackExport, MaxCallbackObjectCount> materializedCallbackExports_;
++        /// Local materialized callback pointers that should re-export their original descriptor. Allocated in full
++        /// (MaxCallbackObjectCount entries) on first use under callbacksMutex_.
++        std::vector<MaterializedCallbackExport> materializedCallbackExports_;
+ 
+-        /// User-local function pointers paired with materialized peer-local callback pointers.
+-        std::array<CallbackFunctionPair, MaxCallbackObjectCount> callbackFunctionPairs_;
++        /// User-local function pointers paired with materialized peer-local callback pointers. Allocated like
++        /// materializedCallbackExports_.
++        std::vector<CallbackFunctionPair> callbackFunctionPairs_;
+ 
+         /// Pending messages consumed by this process but not by their target wait.
+         std::unique_ptr<std::array<WireMessage, MaxPendingMessageCount>> pending_;
+diff --git a/include/mpcabi/rpc/traits.hpp b/include/mpcabi/rpc/traits.hpp
+index 781db83..0f1c92c 100644
+--- a/include/mpcabi/rpc/traits.hpp
++++ b/include/mpcabi/rpc/traits.hpp
+@@ -19,6 +19,7 @@
+ #include <mpcabi/rpc/wire.hpp>
+ #include <type_traits>
+ #include <utility>
++#include <vector>
+ 
+ namespace mpcabi
+ {
+@@ -197,7 +198,31 @@ namespace mpcabi
+     {
+       public:
+         /// Creates an empty type registry.
+-        TypeRegistry() noexcept : entries_{}, count_{0U} {}
++        TypeRegistry() noexcept : entries_{} {}
++
++        /// Copies the registrations; the copy reserves the full table like the original.
++        TypeRegistry(const TypeRegistry& other) : entries_{}
++        {
++            if (!other.entries_.empty())
++            {
++                entries_.reserve(MaxCallbackTypeCount);
++                entries_.insert(entries_.end(), other.entries_.begin(), other.entries_.end());
++            }
++        }
++
++        TypeRegistry& operator=(const TypeRegistry& other)
++        {
++            if (this != &other)
++            {
++                TypeRegistry copy{other};
++                entries_.swap(copy.entries_);
++            }
++            return *this;
++        }
++
++        TypeRegistry(TypeRegistry&&) noexcept = default;
++        TypeRegistry& operator=(TypeRegistry&&) noexcept = default;
++        ~TypeRegistry() = default;
+ 
+         /// Registers one static callback slot using a compiler-derived local callback type id.
+         /// Use the overload taking an explicit name for any cross-process or cross-toolchain ABI boundary.
+@@ -294,7 +319,7 @@ namespace mpcabi
+         /// Returns a callback type entry by wire name.
+         const CallbackTypeEntry& callbackTypeById(const CallbackTypeId typeId) const
+         {
+-            for (std::size_t index = 0U; index < count_; ++index)
++            for (std::size_t index = 0U; index < entries_.size(); ++index)
+             {
+                 if (entries_[index].typeId == typeId)
+                 {
+@@ -360,17 +385,23 @@ namespace mpcabi
+             {
+                 throw CallbackError{"callback type name already registered for different signature"};
+             }
+-            if (count_ >= MaxCallbackTypeCount)
++            if (entries_.size() >= MaxCallbackTypeCount)
+             {
+                 throw CallbackError{"too many callback types"};
+             }
+-            CallbackTypeEntry& entry = entries_[count_];
++            // The table is reserved once and never reallocated, so entries keep their address while the
++            // connection that owns this registry reads them from another thread.
++            if (entries_.capacity() < MaxCallbackTypeCount)
++            {
++                entries_.reserve(MaxCallbackTypeCount);
++            }
++            entries_.emplace_back();
++            CallbackTypeEntry& entry = entries_.back();
+             entry.typeKey = key;
+             entry.typeId = typeId;
+             entry.dispatcher = &dispatchCallback<TCallback>;
+             entry.slotCount = 0U;
+             entry.active = true;
+-            ++count_;
+             return entry;
+         }
+ 
+@@ -378,7 +409,7 @@ namespace mpcabi
+         /// Finds a callback entry by local template key.
+         CallbackTypeEntry* findEntry(const void* const key) noexcept
+         {
+-            for (std::size_t index = 0U; index < count_; ++index)
++            for (std::size_t index = 0U; index < entries_.size(); ++index)
+             {
+                 if (entries_[index].active && (entries_[index].typeKey == key))
+                 {
+@@ -391,7 +422,7 @@ namespace mpcabi
+         /// Finds a callback entry by local template key.
+         const CallbackTypeEntry* findEntry(const void* const key) const noexcept
+         {
+-            for (std::size_t index = 0U; index < count_; ++index)
++            for (std::size_t index = 0U; index < entries_.size(); ++index)
+             {
+                 if (entries_[index].active && (entries_[index].typeKey == key))
+                 {
+@@ -404,7 +435,7 @@ namespace mpcabi
+         /// Finds a callback entry by wire name.
+         const CallbackTypeEntry* findEntryById(const CallbackTypeId typeId) const noexcept
+         {
+-            for (std::size_t index = 0U; index < count_; ++index)
++            for (std::size_t index = 0U; index < entries_.size(); ++index)
+             {
+                 if (entries_[index].active && (entries_[index].typeId == typeId))
+                 {
+@@ -447,11 +478,8 @@ namespace mpcabi
+             }
+         }
+ 
+-        /// Fixed callback type table.
+-        std::array<CallbackTypeEntry, MaxCallbackTypeCount> entries_;
+-
+-        /// Number of active callback type entries.
+-        std::size_t count_;
++        /// Registered callback types, at most MaxCallbackTypeCount.
++        std::vector<CallbackTypeEntry> entries_;
+     };
+ 
+     /// Writes one argument using its registered transfer behavior.
+diff --git a/src/heap/fault_mapping_registry.cpp b/src/heap/fault_mapping_registry.cpp
+index 4f59fa4..dc69fe8 100644
+--- a/src/heap/fault_mapping_registry.cpp
++++ b/src/heap/fault_mapping_registry.cpp
+@@ -14,15 +14,13 @@
+ #include <mpcabi/heap/limits.hpp>
+ #include <mpcabi/heap/shared_structs.hpp>
+ #include <mpcabi/os/shared_memory.hpp>
++#include <new>
+ #include <thread>
+ 
+ namespace mpcabi::heap
+ {
+     namespace
+     {
+-        /// Maximum number of simultaneously registered raw-pointer heap windows.
+-        constexpr std::size_t MaxRegisteredFaultHeaps = 16U;
+-
+         /// Free registry slot state.
+         constexpr std::uint32_t RegistrySlotFree = 0U;
+ 
+@@ -50,6 +48,19 @@ namespace mpcabi::heap
+         /// Bounded spin interval before yielding while waiting for in-flight slot users.
+         constexpr std::size_t ResolverDrainYieldInterval = 1024U;
+ 
++        /// Per-segment fault-resolver state of one registered heap.
++        struct SegmentMappingState final
++        {
++            /// Non-zero when a heap handle outside this registry already mapped the segment.
++            std::atomic<std::uint32_t> externallyMapped;
++
++            /// Lazy resolver state of the segment.
++            std::atomic<std::uint32_t> lazyState;
++
++            /// Mapping opened by the fault resolver.
++            os::RawSharedMemoryMapping lazyMapping;
++        };
++
+         /// Stores one process-local registered heap window.
+         struct RegisteredHeap final
+         {
+@@ -65,14 +76,9 @@ namespace mpcabi::heap
+             /// Number of resolvers or snapshots currently reading this slot.
+             std::atomic<std::uint32_t> activeUsers;
+ 
+-            /// Segments known to be mapped by a heap handle outside this registry.
+-            std::array<std::atomic<std::uint32_t>, MaxHeapSegmentCount> externallyMapped;
+-
+-            /// Lazy resolver state for each segment.
+-            std::array<std::atomic<std::uint32_t>, MaxHeapSegmentCount> lazyState;
+-
+-            /// Lazily mapped segments opened by the fault resolver.
+-            std::array<os::RawSharedMemoryMapping, MaxHeapSegmentCount> lazyMappings;
++            /// MaxHeapSegmentCount entries, allocated when the slot is first registered and reused by later
++            /// registrations. Never freed, because a fault resolver may still read it after unregistration starts.
++            std::atomic<SegmentMappingState*> segments;
+         };
+ 
+         /// Result from probing one address in the registry.
+@@ -89,7 +95,7 @@ namespace mpcabi::heap
+         };
+ 
+         /// Process-local fixed heap registry. Resolver operations use only atomics.
+-        std::array<RegisteredHeap, MaxRegisteredFaultHeaps> gRegistry{};
++        std::array<RegisteredHeap, MaxFaultMappedHeaps> gRegistry{};
+ 
+         /// Copies a bounded C string into a fixed storage field.
+         void copyFixedString(std::array<char, MaxHeapNameBytes>& target, const char* const source) noexcept
+@@ -177,33 +183,49 @@ namespace mpcabi::heap
+         }
+ 
+         /// Resets per-segment atomic flags in a slot being initialized.
+-        void resetSegmentFlags(RegisteredHeap& slot) noexcept
++        void resetSegmentFlags(SegmentMappingState* const segments) noexcept
+         {
+             for (std::size_t index = 0U; index < MaxHeapSegmentCount; ++index)
+             {
+-                slot.externallyMapped[index].store(0U, std::memory_order_relaxed);
+-                slot.lazyState[index].store(SegmentMappingUnmapped, std::memory_order_relaxed);
++                segments[index].externallyMapped.store(0U, std::memory_order_relaxed);
++                segments[index].lazyState.store(SegmentMappingUnmapped, std::memory_order_relaxed);
++            }
++        }
++
++        /// Returns the per-segment table of a slot being initialized, allocating it on first use.
++        SegmentMappingState* slotSegments(RegisteredHeap& slot) noexcept
++        {
++            SegmentMappingState* segments = slot.segments.load(std::memory_order_acquire);
++            if (segments == nullptr)
++            {
++                segments = new (std::nothrow) SegmentMappingState[MaxHeapSegmentCount]{};
++                if (segments != nullptr)
++                {
++                    slot.segments.store(segments, std::memory_order_release);
++                }
+             }
++            return segments;
+         }
+ 
+         /// Claims responsibility for mapping one segment, or observes the result from another resolver.
+         FaultAddressResolution claimSegmentMapping(RegisteredHeap& slot, const std::size_t segmentIndex) noexcept
+         {
++            SegmentMappingState& segment = slot.segments.load(std::memory_order_acquire)[segmentIndex];
+             for (std::size_t attempt = 0U; attempt < MaxConcurrentMappingSpinCount; ++attempt)
+             {
+                 if (slot.state.load(std::memory_order_acquire) != RegistrySlotActive)
+                 {
+                     return FaultAddressResolution::MappingFailed;
+                 }
+-                std::uint32_t state = slot.lazyState[segmentIndex].load(std::memory_order_acquire);
++                std::uint32_t state = segment.lazyState.load(std::memory_order_acquire);
+                 if (state == SegmentMappingMapped)
+                 {
+                     return FaultAddressResolution::AlreadyMappedCommittedRange;
+                 }
+                 if (state == SegmentMappingUnmapped)
+                 {
+-                    if (slot.lazyState[segmentIndex].compare_exchange_strong(
+-                            state, SegmentMappingInProgress, std::memory_order_acq_rel, std::memory_order_acquire))
++                    if (segment.lazyState.compare_exchange_strong(state, SegmentMappingInProgress,
++                                                                  std::memory_order_acq_rel, std::memory_order_acquire))
+                     {
+                         return FaultAddressResolution::MappedCommittedRange;
+                     }
+@@ -257,8 +279,9 @@ namespace mpcabi::heap
+                     releaseSlot(candidate);
+                     return RegistryProbe{FaultAddressResolution::InReservedButUncommitted, nullptr, 0U};
+                 }
+-                if ((candidate.externallyMapped[index].load(std::memory_order_acquire) != 0U) ||
+-                    (candidate.lazyState[index].load(std::memory_order_acquire) == SegmentMappingMapped))
++                const SegmentMappingState& segment = candidate.segments.load(std::memory_order_acquire)[index];
++                if ((segment.externallyMapped.load(std::memory_order_acquire) != 0U) ||
++                    (segment.lazyState.load(std::memory_order_acquire) == SegmentMappingMapped))
+                 {
+                     releaseSlot(candidate);
+                     return RegistryProbe{FaultAddressResolution::AlreadyMappedCommittedRange, nullptr, index};
+@@ -294,8 +317,14 @@ namespace mpcabi::heap
+             if (slot.state.compare_exchange_strong(expected, RegistrySlotInitializing, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire))
+             {
++                SegmentMappingState* const segments = slotSegments(slot);
++                if (segments == nullptr)
++                {
++                    slot.state.store(RegistrySlotFree, std::memory_order_release);
++                    return FaultAddressResolution::NotInRegisteredHeap;
++                }
+                 copyFixedString(slot.name, heapName);
+-                resetSegmentFlags(slot);
++                resetSegmentFlags(segments);
+                 slot.activeUsers.store(0U, std::memory_order_release);
+                 slot.control.store(&control, std::memory_order_release);
+                 slot.state.store(RegistrySlotActive, std::memory_order_release);
+@@ -316,7 +345,8 @@ namespace mpcabi::heap
+         {
+             if (activeControlMatches(slot, control))
+             {
+-                slot.externallyMapped[segmentIndex].store(1U, std::memory_order_release);
++                slot.segments.load(std::memory_order_acquire)[segmentIndex].externallyMapped.store(
++                    1U, std::memory_order_release);
+                 return;
+             }
+         }
+@@ -341,10 +371,11 @@ namespace mpcabi::heap
+             waitForSlotUsersToDrain(slot);
+             slot.control.store(nullptr, std::memory_order_release);
+             slot.name.fill('\0');
+-            resetSegmentFlags(slot);
+-            for (os::RawSharedMemoryMapping& mapping : slot.lazyMappings)
++            SegmentMappingState* const segments = slot.segments.load(std::memory_order_acquire);
++            resetSegmentFlags(segments);
++            for (std::size_t index = 0U; index < MaxHeapSegmentCount; ++index)
+             {
+-                os::unmapSharedMemoryNoThrow(mapping);
++                os::unmapSharedMemoryNoThrow(segments[index].lazyMapping);
+             }
+             slot.state.store(RegistrySlotFree, std::memory_order_release);
+             return;
+@@ -383,9 +414,10 @@ namespace mpcabi::heap
+         const SegmentRecord& record = control->segments[index];
+         const std::uintptr_t base = static_cast<std::uintptr_t>(control->fixedBaseAddress);
+         const std::size_t segmentBytes = static_cast<std::size_t>(control->segmentBytes);
++        SegmentMappingState& segment = slot.segments.load(std::memory_order_acquire)[index];
+         if ((segmentBytes != 0U) && (index > (std::numeric_limits<std::uintptr_t>::max() - base) / segmentBytes))
+         {
+-            slot.lazyState[index].store(SegmentMappingUnmapped, std::memory_order_release);
++            segment.lazyState.store(SegmentMappingUnmapped, std::memory_order_release);
+             releaseSlot(slot);
+             return FaultAddressResolution::MappingFailed;
+         }
+@@ -395,12 +427,12 @@ namespace mpcabi::heap
+                                          static_cast<std::size_t>(record.bytes), requestedAddress);
+         if (mapping.data == nullptr)
+         {
+-            slot.lazyState[index].store(SegmentMappingUnmapped, std::memory_order_release);
++            segment.lazyState.store(SegmentMappingUnmapped, std::memory_order_release);
+             releaseSlot(slot);
+             return FaultAddressResolution::MappingFailed;
+         }
+-        slot.lazyMappings[index] = mapping;
+-        slot.lazyState[index].store(SegmentMappingMapped, std::memory_order_release);
++        segment.lazyMapping = mapping;
++        segment.lazyState.store(SegmentMappingMapped, std::memory_order_release);
+         releaseSlot(slot);
+         return FaultAddressResolution::MappedCommittedRange;
+     }
+diff --git a/src/heap/shared_heap.cpp b/src/heap/shared_heap.cpp
+index 8aea84e..fdf4f2e 100644
+--- a/src/heap/shared_heap.cpp
++++ b/src/heap/shared_heap.cpp
+@@ -360,8 +360,9 @@ namespace mpcabi::heap
+ 
+     /// \brief Implements SharedHeap::SharedHeap.
+     SharedHeap::SharedHeap(const char* const name, os::SharedMemory controlMemory, HeapControlBlock* const control,
+-                           const bool ownsStorage) noexcept
+-        : name_{}, controlMemory_{std::move(controlMemory)}, control_{control}, ownsStorage_{ownsStorage}, segments_{}
++                           const bool ownsStorage)
++        : name_{}, controlMemory_{std::move(controlMemory)}, control_{control}, ownsStorage_{ownsStorage},
++          segments_(MaxHeapSegmentCount)
+     {
+         copyName(name_, name);
+     }
+@@ -478,7 +479,7 @@ namespace mpcabi::heap
+         {
+             throw HeapError{HeapErrorCode::RuntimeError, "shared heap cannot be registered for fault mapping"};
+         }
+-        for (std::size_t index = 0U; index < MaxHeapSegmentCount; ++index)
++        for (std::size_t index = 0U; index < segments_.size(); ++index)
+         {
+             if (segments_[index].valid())
+             {
+@@ -617,7 +618,7 @@ namespace mpcabi::heap
+         }
+         thread::SharedPriorityMutexRef lock{control_->lock};
+         thread::SharedPriorityMutexGuard guard{lock};
+-        for (std::size_t index = 0U; index < MaxHeapSegmentCount; ++index)
++        for (std::size_t index = 0U; index < segments_.size(); ++index)
+         {
+             if (containsInSegment(index, pointer))
+             {
+@@ -691,7 +692,7 @@ namespace mpcabi::heap
+         {
+             return false;
+         }
+-        for (std::size_t index = 0U; index < MaxHeapSegmentCount; ++index)
++        for (std::size_t index = 0U; index < segments_.size(); ++index)
+         {
+             if (containsInSegment(index, pointer))
+             {
+@@ -838,7 +839,7 @@ namespace mpcabi::heap
+             control_->pageBytes = toU32(hostPageBytes());
+             control_->maxSegments = toU32(maxSegments);
+             new (&control_->segmentCount) std::atomic<std::uint32_t>{0U};
+-            for (std::size_t index = 0U; index < MaxHeapSegmentCount; ++index)
++            for (std::size_t index = 0U; index < control_->segments.size(); ++index)
+             {
+                 SegmentRecord& record = control_->segments[index];
+                 new (&record.active) std::atomic<unsigned int>{0U};
+@@ -885,7 +886,8 @@ namespace mpcabi::heap
+         {
+             return;
+         }
+-        const std::size_t count = static_cast<std::size_t>(control_->segmentCount.load(std::memory_order_acquire));
++        const std::size_t count = std::min<std::size_t>(
++            static_cast<std::size_t>(control_->segmentCount.load(std::memory_order_acquire)), segments_.size());
+         for (std::size_t index = 0U; index < count; ++index)
+         {
+             if (!segments_[index].valid())
+@@ -989,7 +991,7 @@ namespace mpcabi::heap
+     /// \brief Implements allocateLocked.
+     void* SharedHeap::allocateLocked(const std::size_t bytes) noexcept
+     {
+-        for (std::size_t index = 0U; index < MaxHeapSegmentCount; ++index)
++        for (std::size_t index = 0U; index < segments_.size(); ++index)
+         {
+             if (segments_[index].valid())
+             {
+@@ -1125,7 +1127,7 @@ namespace mpcabi::heap
+     /// \brief Implements containsInSegment.
+     bool SharedHeap::containsInSegment(const std::size_t index, const void* const pointer) const noexcept
+     {
+-        if ((index >= MaxHeapSegmentCount) || (!segments_[index].valid()) || (pointer == nullptr))
++        if ((index >= segments_.size()) || (!segments_[index].valid()) || (pointer == nullptr))
+         {
+             return false;
+         }
+diff --git a/src/os/linux/fault_mapping_userfaultfd.cpp b/src/os/linux/fault_mapping_userfaultfd.cpp
+index 2983c6e..a0df05d 100644
+--- a/src/os/linux/fault_mapping_userfaultfd.cpp
++++ b/src/os/linux/fault_mapping_userfaultfd.cpp
+@@ -33,7 +33,7 @@ namespace
+     constexpr int PollTimeoutMilliseconds = 50;
+ 
+     /// Maximum number of heap windows registered by one guard instance.
+-    constexpr std::size_t MaxRegisteredWindows = 16U;
++    constexpr std::size_t MaxRegisteredWindows = mpcabi::heap::MaxFaultMappedHeaps;
+ 
+     /// Use baseline userfaultfd flags to avoid depending on optional kernel-header flags.
+     constexpr int UserModeOnlyFlag = 0;
+diff --git a/tests/test_heap_posix.cpp b/tests/test_heap_posix.cpp
+index cfa50db..c4f3b0c 100644
+--- a/tests/test_heap_posix.cpp
++++ b/tests/test_heap_posix.cpp
+@@ -209,7 +209,7 @@ TEST(SharedHeap, RejectsHeapSizesNotAlignedToPageSize)
+ 
+ TEST(SharedHeap, FaultMappedHeapRegistrationFailureThrows)
+ {
+-    constexpr std::size_t registryCapacity = 16U;
++    constexpr std::size_t registryCapacity = mpcabi::heap::MaxFaultMappedHeaps;
+     constexpr std::size_t bytes = 8192U;
+     std::vector<mpcabi::heap::SharedHeap> heaps{};
+     heaps.reserve(registryCapacity);
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,1109 @@
+From 323843e0edccb17a0b3cdba925a0b976cd90e385 Mon Sep 17 00:00:00 2001
+From: Plumerault <rdlab@unveil-instruments.com>
+Date: Tue, 6 Oct 2026 15:16:16 +0200
+Subject: [PATCH 06/15] Move the old shared sync primitives to thread::legacy
+
+SharedPriorityMutex*, SharedConditionVariable* and SharedEvent* stay for
+the current listener, channel, runtime and heap, but now live in
+mpcabi::thread::legacy under <mpcabi/thread/legacy/> and are no longer
+exposed by <mpcabi/thread.hpp>. SharedSyncError moves to
+<mpcabi/thread/error.hpp>. The POSIX legacy source includes <unistd.h>,
+so condition waits really use CLOCK_MONOTONIC deadlines (asserted on
+Linux). LocalMutex and the POSIX ManualResetEvent use priority
+inheritance only with MPCABI_POSIX_PRIORITY_INHERITANCE=1 and fall back
+to a plain mutex when the platform refuses it.
+
+---
+ CMakeLists.txt                                |   6 +-
+ include/mpcabi/heap/shared_heap.hpp           |   2 +-
+ include/mpcabi/heap/shared_structs.hpp        |   4 +-
+ include/mpcabi/rpc/channel.hpp                |  46 ++++----
+ include/mpcabi/rpc/listener.hpp               |  81 +++++++-------
+ include/mpcabi/rpc/wire.hpp                   |   8 +-
+ include/mpcabi/thread.hpp                     |   2 +-
+ include/mpcabi/thread/error.hpp               |  21 ++++
+ .../thread/{ => legacy}/shared_sync.hpp       |  31 ++----
+ .../shared_sync_initialization.hpp            |  11 +-
+ include/mpcabi/thread/local_mutex.hpp         |   8 +-
+ src/heap/shared_heap.cpp                      |  16 +--
+ src/os/posix/event.cpp                        |  16 ++-
+ ...mmon.cpp => legacy_shared_sync_common.cpp} |  14 +--
+ ...shared_sync.cpp => legacy_shared_sync.cpp} |  12 +-
+ src/thread/posix/local_mutex.cpp              |  18 +--
+ ...shared_sync.cpp => legacy_shared_sync.cpp} |   8 +-
+ tests/multiprocess_peer.cpp                   |  12 +-
+ tests/test_rpc.cpp                            |   6 +-
+ tests/test_thread.cpp                         | 104 +++++++++---------
+ 20 files changed, 222 insertions(+), 204 deletions(-)
+ create mode 100644 include/mpcabi/thread/error.hpp
+ rename include/mpcabi/thread/{ => legacy}/shared_sync.hpp (90%)
+ rename include/mpcabi/thread/{detail => legacy}/shared_sync_initialization.hpp (93%)
+ rename src/thread/{shared_sync_common.cpp => legacy_shared_sync_common.cpp} (88%)
+ rename src/thread/posix/{shared_sync.cpp => legacy_shared_sync.cpp} (96%)
+ rename src/thread/windows/{shared_sync.cpp => legacy_shared_sync.cpp} (97%)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 086f165..4ba9f19 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -51,7 +51,7 @@ else()
+ endif()
+ set_target_properties(mpcabi_os PROPERTIES EXPORT_NAME os)
+ 
+-add_library(mpcabi_thread STATIC src/thread/context.cpp src/thread/shared_sync_common.cpp)
++add_library(mpcabi_thread STATIC src/thread/context.cpp src/thread/legacy_shared_sync_common.cpp)
+ add_library(mpcabi::thread ALIAS mpcabi_thread)
+ target_compile_features(mpcabi_thread PUBLIC cxx_std_17)
+ target_include_directories(
+@@ -62,10 +62,10 @@ target_include_directories(
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+ target_link_libraries(mpcabi_thread PUBLIC mpcabi::os)
+ if(WIN32)
+-    target_sources(mpcabi_thread PRIVATE src/thread/windows/local_mutex.cpp src/thread/windows/shared_sync.cpp)
++    target_sources(mpcabi_thread PRIVATE src/thread/windows/local_mutex.cpp src/thread/windows/legacy_shared_sync.cpp)
+     target_compile_definitions(mpcabi_thread PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+ else()
+-    target_sources(mpcabi_thread PRIVATE src/thread/posix/local_mutex.cpp src/thread/posix/shared_sync.cpp)
++    target_sources(mpcabi_thread PRIVATE src/thread/posix/local_mutex.cpp src/thread/posix/legacy_shared_sync.cpp)
+     target_link_libraries(mpcabi_thread PUBLIC Threads::Threads)
+ endif()
+ set_target_properties(mpcabi_thread PROPERTIES EXPORT_NAME thread)
+diff --git a/include/mpcabi/heap/shared_heap.hpp b/include/mpcabi/heap/shared_heap.hpp
+index 80db9e7..c52bb6b 100644
+--- a/include/mpcabi/heap/shared_heap.hpp
++++ b/include/mpcabi/heap/shared_heap.hpp
+@@ -16,7 +16,7 @@
+ #include <mpcabi/heap/shared_structs.hpp>
+ #include <mpcabi/os/shared_memory.hpp>
+ #include <mpcabi/os/virtual_memory.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+diff --git a/include/mpcabi/heap/shared_structs.hpp b/include/mpcabi/heap/shared_structs.hpp
+index 6a066f6..d9eac40 100644
+--- a/include/mpcabi/heap/shared_structs.hpp
++++ b/include/mpcabi/heap/shared_structs.hpp
+@@ -12,7 +12,7 @@
+ #include <cstdint>
+ #include <mpcabi/config.hpp>
+ #include <mpcabi/heap/limits.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
+ #include <type_traits>
+ 
+ namespace mpcabi::heap
+@@ -60,7 +60,7 @@ namespace mpcabi::heap
+         std::atomic<std::uint32_t> layoutVersion;
+ 
+         /// Process-shared heap metadata lock.
+-        thread::SharedPriorityMutexWord lock;
++        thread::legacy::SharedPriorityMutexWord lock;
+ 
+         /// Maximum logical bytes that the heap may grow to.
+         std::uint64_t reservedBytes;
+diff --git a/include/mpcabi/rpc/channel.hpp b/include/mpcabi/rpc/channel.hpp
+index c298ea1..a33a6d5 100644
+--- a/include/mpcabi/rpc/channel.hpp
++++ b/include/mpcabi/rpc/channel.hpp
+@@ -15,7 +15,7 @@
+ #include <mpcabi/rpc/detail/handshake.hpp>
+ #include <mpcabi/rpc/error.hpp>
+ #include <mpcabi/rpc/wire.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
+ #include <new>
+ #include <string>
+ #include <string_view>
+@@ -83,10 +83,10 @@ namespace mpcabi
+         void send(const ChannelSide side, const WireMessage& message)
+         {
+             WireQueue& queue = outboundQueue(side);
+-            thread::SharedPriorityMutexRef mutex{queue.mutex};
+-            thread::SharedConditionVariableRef notFull{queue.notFull};
+-            thread::SharedConditionVariableRef notEmpty{queue.notEmpty};
+-            thread::SharedPriorityMutexGuard guard{mutex};
++            thread::legacy::SharedPriorityMutexRef mutex{queue.mutex};
++            thread::legacy::SharedConditionVariableRef notFull{queue.notFull};
++            thread::legacy::SharedConditionVariableRef notEmpty{queue.notEmpty};
++            thread::legacy::SharedPriorityMutexGuard guard{mutex};
+             while (isFull(queue) && !isClosedForSend(side))
+             {
+                 notFull.wait(mutex);
+@@ -107,10 +107,10 @@ namespace mpcabi
+         void receive(const ChannelSide side, WireMessage& message)
+         {
+             WireQueue& queue = inboundQueue(side);
+-            thread::SharedPriorityMutexRef mutex{queue.mutex};
+-            thread::SharedConditionVariableRef notFull{queue.notFull};
+-            thread::SharedConditionVariableRef notEmpty{queue.notEmpty};
+-            thread::SharedPriorityMutexGuard guard{mutex};
++            thread::legacy::SharedPriorityMutexRef mutex{queue.mutex};
++            thread::legacy::SharedConditionVariableRef notFull{queue.notFull};
++            thread::legacy::SharedConditionVariableRef notEmpty{queue.notEmpty};
++            thread::legacy::SharedPriorityMutexGuard guard{mutex};
+             while (isEmpty(queue) && !isClosedForReceive(side))
+             {
+                 notEmpty.wait(mutex);
+@@ -130,9 +130,9 @@ namespace mpcabi
+             try
+             {
+                 WireQueue& queue = outboundQueue(side);
+-                thread::SharedPriorityMutexRef mutex{queue.mutex};
+-                thread::SharedConditionVariableRef notEmpty{queue.notEmpty};
+-                thread::SharedPriorityMutexGuard guard{mutex};
++                thread::legacy::SharedPriorityMutexRef mutex{queue.mutex};
++                thread::legacy::SharedConditionVariableRef notEmpty{queue.notEmpty};
++                thread::legacy::SharedPriorityMutexGuard guard{mutex};
+                 if (isFull(queue) || isClosedForSend(side))
+                 {
+                     return false;
+@@ -153,9 +153,9 @@ namespace mpcabi
+             try
+             {
+                 WireQueue& queue = inboundQueue(side);
+-                thread::SharedPriorityMutexRef mutex{queue.mutex};
+-                thread::SharedConditionVariableRef notFull{queue.notFull};
+-                thread::SharedPriorityMutexGuard guard{mutex};
++                thread::legacy::SharedPriorityMutexRef mutex{queue.mutex};
++                thread::legacy::SharedConditionVariableRef notFull{queue.notFull};
++                thread::legacy::SharedPriorityMutexGuard guard{mutex};
+                 if (isEmpty(queue))
+                 {
+                     return false;
+@@ -309,13 +309,13 @@ namespace mpcabi
+         /// Initializes one wire queue in shared memory.
+         static void initializeQueue(WireQueue& queue, const std::string_view prefix)
+         {
+-            thread::prepareSharedPriorityMutexWordStorage(queue.mutex);
+-            thread::prepareSharedConditionVariableWordStorage(queue.notEmpty);
+-            thread::prepareSharedConditionVariableWordStorage(queue.notFull);
++            thread::legacy::prepareSharedPriorityMutexWordStorage(queue.mutex);
++            thread::legacy::prepareSharedConditionVariableWordStorage(queue.notEmpty);
++            thread::legacy::prepareSharedConditionVariableWordStorage(queue.notFull);
+             const std::string ownedPrefix{prefix};
+-            thread::initializeSharedPriorityMutex(queue.mutex, (ownedPrefix + ".mutex").c_str());
+-            thread::initializeSharedConditionVariable(queue.notEmpty, (ownedPrefix + ".not_empty").c_str());
+-            thread::initializeSharedConditionVariable(queue.notFull, (ownedPrefix + ".not_full").c_str());
++            thread::legacy::initializeSharedPriorityMutex(queue.mutex, (ownedPrefix + ".mutex").c_str());
++            thread::legacy::initializeSharedConditionVariable(queue.notEmpty, (ownedPrefix + ".not_empty").c_str());
++            thread::legacy::initializeSharedConditionVariable(queue.notFull, (ownedPrefix + ".not_full").c_str());
+             queue.head = 0U;
+             queue.tail = 0U;
+             queue.count = 0U;
+@@ -356,8 +356,8 @@ namespace mpcabi
+         {
+             try
+             {
+-                thread::SharedConditionVariableRef notEmpty{queue.notEmpty};
+-                thread::SharedConditionVariableRef notFull{queue.notFull};
++                thread::legacy::SharedConditionVariableRef notEmpty{queue.notEmpty};
++                thread::legacy::SharedConditionVariableRef notFull{queue.notFull};
+                 notEmpty.notifyAll();
+                 notFull.notifyAll();
+             }
+diff --git a/include/mpcabi/rpc/listener.hpp b/include/mpcabi/rpc/listener.hpp
+index e0af233..e5e1193 100644
+--- a/include/mpcabi/rpc/listener.hpp
++++ b/include/mpcabi/rpc/listener.hpp
+@@ -20,7 +20,7 @@
+ #include <mpcabi/rpc/detail/validation.hpp>
+ #include <mpcabi/rpc/error.hpp>
+ #include <mpcabi/rpc/limits.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
+ #include <string>
+ #include <string_view>
+ 
+@@ -69,16 +69,16 @@ namespace mpcabi
+         std::atomic<std::uint32_t> protocolVersion;
+ 
+         /// Process-shared mutex protecting slot allocation and accept.
+-        thread::SharedPriorityMutexWord mutex;
++        thread::legacy::SharedPriorityMutexWord mutex;
+ 
+         /// Notifies the listener when a client publishes a request.
+-        thread::SharedConditionVariableWord requestCondition;
++        thread::legacy::SharedConditionVariableWord requestCondition;
+ 
+         /// Notifies a client when its slot is accepted.
+-        thread::SharedConditionVariableWord acceptedCondition;
++        thread::legacy::SharedConditionVariableWord acceptedCondition;
+ 
+         /// Manual-reset event set while at least one request is pending.
+-        thread::SharedEventWord requestEvent;
++        thread::legacy::SharedEventWord requestEvent;
+ 
+         /// Non-zero when the listener should unblock and stop accepting.
+         std::atomic<std::uint32_t> stopRequested;
+@@ -188,17 +188,18 @@ namespace mpcabi
+     {
+         new (&state.magic) std::atomic<std::uint32_t>{0U};
+         new (&state.protocolVersion) std::atomic<std::uint32_t>{ProtocolVersion};
+-        thread::prepareSharedPriorityMutexWordStorage(state.mutex);
+-        thread::prepareSharedConditionVariableWordStorage(state.requestCondition);
+-        thread::prepareSharedConditionVariableWordStorage(state.acceptedCondition);
+-        thread::prepareSharedEventWordStorage(state.requestEvent);
++        thread::legacy::prepareSharedPriorityMutexWordStorage(state.mutex);
++        thread::legacy::prepareSharedConditionVariableWordStorage(state.requestCondition);
++        thread::legacy::prepareSharedConditionVariableWordStorage(state.acceptedCondition);
++        thread::legacy::prepareSharedEventWordStorage(state.requestEvent);
+         const std::string ownedEndpoint{endpoint};
+-        thread::initializeSharedPriorityMutex(state.mutex, (ownedEndpoint + ".listener.mutex").c_str());
+-        thread::initializeSharedConditionVariable(state.requestCondition,
+-                                                  (ownedEndpoint + ".listener.request_cv").c_str());
+-        thread::initializeSharedConditionVariable(state.acceptedCondition,
+-                                                  (ownedEndpoint + ".listener.accepted_cv").c_str());
+-        thread::initializeSharedEvent(state.requestEvent, (ownedEndpoint + ".listener.request_event").c_str(), false);
++        thread::legacy::initializeSharedPriorityMutex(state.mutex, (ownedEndpoint + ".listener.mutex").c_str());
++        thread::legacy::initializeSharedConditionVariable(state.requestCondition,
++                                                          (ownedEndpoint + ".listener.request_cv").c_str());
++        thread::legacy::initializeSharedConditionVariable(state.acceptedCondition,
++                                                          (ownedEndpoint + ".listener.accepted_cv").c_str());
++        thread::legacy::initializeSharedEvent(state.requestEvent, (ownedEndpoint + ".listener.request_event").c_str(),
++                                              false);
+         new (&state.stopRequested) std::atomic<std::uint32_t>{0U};
+         new (&state.nextSessionId) std::atomic<std::uint64_t>{1U};
+         for (ListenerSlot& slot : state.slots)
+@@ -238,9 +239,9 @@ namespace mpcabi
+         /// Blocks until one pending client request can be accepted.
+         bool accept(AcceptedSession& session) noexcept
+         {
+-            thread::SharedPriorityMutexRef mutex{state_->mutex};
+-            thread::SharedConditionVariableRef requestCondition{state_->requestCondition};
+-            thread::SharedPriorityMutexGuard guard{mutex};
++            thread::legacy::SharedPriorityMutexRef mutex{state_->mutex};
++            thread::legacy::SharedConditionVariableRef requestCondition{state_->requestCondition};
++            thread::legacy::SharedPriorityMutexGuard guard{mutex};
+             for (;;)
+             {
+                 const std::size_t index = findRequestedSlotLocked();
+@@ -261,8 +262,8 @@ namespace mpcabi
+         /// Attempts to accept one pending client request without blocking.
+         bool tryAccept(AcceptedSession& session) noexcept
+         {
+-            thread::SharedPriorityMutexRef mutex{state_->mutex};
+-            thread::SharedPriorityMutexGuard guard{mutex};
++            thread::legacy::SharedPriorityMutexRef mutex{state_->mutex};
++            thread::legacy::SharedPriorityMutexGuard guard{mutex};
+             const std::size_t index = findRequestedSlotLocked();
+             if (index >= MaxPendingConnectionCount)
+             {
+@@ -277,9 +278,9 @@ namespace mpcabi
+         /// Returns false when cancellation or listener shutdown won the race and the worker must be discarded.
+         bool tryCompleteAccept(const AcceptedSession& session) noexcept
+         {
+-            thread::SharedPriorityMutexRef mutex{state_->mutex};
+-            thread::SharedConditionVariableRef acceptedCondition{state_->acceptedCondition};
+-            thread::SharedPriorityMutexGuard guard{mutex};
++            thread::legacy::SharedPriorityMutexRef mutex{state_->mutex};
++            thread::legacy::SharedConditionVariableRef acceptedCondition{state_->acceptedCondition};
++            thread::legacy::SharedPriorityMutexGuard guard{mutex};
+             ListenerSlot& slot = state_->slots[session.slotIndex];
+             if (!detail::completeCreatingListenerSlotLocked(slot, ListenerSlotState::Accepted))
+             {
+@@ -298,9 +299,9 @@ namespace mpcabi
+         /// Publishes that a requested session could not be created.
+         void rejectAccept(const AcceptedSession& session) noexcept
+         {
+-            thread::SharedPriorityMutexRef mutex{state_->mutex};
+-            thread::SharedConditionVariableRef acceptedCondition{state_->acceptedCondition};
+-            thread::SharedPriorityMutexGuard guard{mutex};
++            thread::legacy::SharedPriorityMutexRef mutex{state_->mutex};
++            thread::legacy::SharedConditionVariableRef acceptedCondition{state_->acceptedCondition};
++            thread::legacy::SharedPriorityMutexGuard guard{mutex};
+             ListenerSlot& slot = state_->slots[session.slotIndex];
+             if (detail::completeCreatingListenerSlotLocked(slot, ListenerSlotState::Closed))
+             {
+@@ -329,10 +330,10 @@ namespace mpcabi
+                 auto* const state = static_cast<ListenerState*>(memory.data());
+                 if (state->magic.load(std::memory_order_acquire) == ListenerMagic)
+                 {
+-                    thread::SharedPriorityMutexRef mutex{state->mutex};
+-                    thread::SharedConditionVariableRef requestCondition{state->requestCondition};
+-                    thread::SharedConditionVariableRef acceptedCondition{state->acceptedCondition};
+-                    thread::SharedPriorityMutexGuard guard{mutex};
++                    thread::legacy::SharedPriorityMutexRef mutex{state->mutex};
++                    thread::legacy::SharedConditionVariableRef requestCondition{state->requestCondition};
++                    thread::legacy::SharedConditionVariableRef acceptedCondition{state->acceptedCondition};
++                    thread::legacy::SharedPriorityMutexGuard guard{mutex};
+                     state->stopRequested.store(1U, std::memory_order_release);
+                     detail::closePendingListenerSlotsLocked(*state);
+                     requestCondition.notifyAll();
+@@ -415,7 +416,7 @@ namespace mpcabi
+         /// Updates the manual-reset request event to match pending-request state.
+         void updateRequestEventLocked() noexcept
+         {
+-            thread::SharedEventRef event{state_->requestEvent};
++            thread::legacy::SharedEventRef event{state_->requestEvent};
+             if (hasRequestedSlotLocked())
+             {
+                 event.set();
+@@ -566,9 +567,9 @@ namespace mpcabi
+         /// Waits until the allocated slot is either accepted, closed, or timed out.
+         void waitUntilAccepted(const std::chrono::steady_clock::time_point deadline)
+         {
+-            thread::SharedPriorityMutexRef mutex{state_->mutex};
+-            thread::SharedConditionVariableRef acceptedCondition{state_->acceptedCondition};
+-            thread::SharedPriorityMutexGuard guard{mutex};
++            thread::legacy::SharedPriorityMutexRef mutex{state_->mutex};
++            thread::legacy::SharedConditionVariableRef acceptedCondition{state_->acceptedCondition};
++            thread::legacy::SharedPriorityMutexGuard guard{mutex};
+             for (;;)
+             {
+                 const ListenerSlotState state = detail::loadListenerSlotState(state_->slots[slotIndex_]);
+@@ -596,9 +597,9 @@ namespace mpcabi
+         /// Allocates one listener slot and publishes a session request.
+         void allocateSlot(const std::chrono::steady_clock::time_point deadline)
+         {
+-            thread::SharedPriorityMutexRef mutex{state_->mutex};
+-            thread::SharedConditionVariableRef requestCondition{state_->requestCondition};
+-            thread::SharedEventRef requestEvent{state_->requestEvent};
++            thread::legacy::SharedPriorityMutexRef mutex{state_->mutex};
++            thread::legacy::SharedConditionVariableRef requestCondition{state_->requestCondition};
++            thread::legacy::SharedEventRef requestEvent{state_->requestEvent};
+             for (;;)
+             {
+                 if (detail::hasHandshakeExpired(deadline))
+@@ -606,7 +607,7 @@ namespace mpcabi
+                     throwSlotAllocationTimeout();
+                 }
+                 {
+-                    thread::SharedPriorityMutexGuard guard{mutex};
++                    thread::legacy::SharedPriorityMutexGuard guard{mutex};
+                     if (state_->stopRequested.load(std::memory_order_acquire) != 0U)
+                     {
+                         throw RpcError{"listener is stopped"};
+@@ -655,8 +656,8 @@ namespace mpcabi
+         {
+             if ((state_ != nullptr) && (slotIndex_ < MaxPendingConnectionCount))
+             {
+-                thread::SharedPriorityMutexRef mutex{state_->mutex};
+-                thread::SharedPriorityMutexGuard guard{mutex};
++                thread::legacy::SharedPriorityMutexRef mutex{state_->mutex};
++                thread::legacy::SharedPriorityMutexGuard guard{mutex};
+                 ListenerSlot& slot = state_->slots[slotIndex_];
+                 detail::clearListenerSlotPayload(slot);
+                 detail::storeListenerSlotState(slot, ListenerSlotState::Free);
+diff --git a/include/mpcabi/rpc/wire.hpp b/include/mpcabi/rpc/wire.hpp
+index 525f718..d4490cb 100644
+--- a/include/mpcabi/rpc/wire.hpp
++++ b/include/mpcabi/rpc/wire.hpp
+@@ -12,7 +12,7 @@
+ #include <cstdint>
+ #include <mpcabi/rpc/ids.hpp>
+ #include <mpcabi/rpc/limits.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
+ 
+ namespace mpcabi
+ {
+@@ -153,13 +153,13 @@ namespace mpcabi
+     struct WireQueue final
+     {
+         /// Process-shared mutex protecting the queue fields.
+-        thread::SharedPriorityMutexWord mutex;
++        thread::legacy::SharedPriorityMutexWord mutex;
+ 
+         /// Signaled when the queue transitions from empty to non-empty.
+-        thread::SharedConditionVariableWord notEmpty;
++        thread::legacy::SharedConditionVariableWord notEmpty;
+ 
+         /// Signaled when the queue transitions from full to not-full.
+-        thread::SharedConditionVariableWord notFull;
++        thread::legacy::SharedConditionVariableWord notFull;
+ 
+         /// Index of the next message to read.
+         std::uint32_t head;
+diff --git a/include/mpcabi/thread.hpp b/include/mpcabi/thread.hpp
+index 2ed647b..9f695d6 100644
+--- a/include/mpcabi/thread.hpp
++++ b/include/mpcabi/thread.hpp
+@@ -7,6 +7,6 @@
+ #pragma once
+ 
+ #include <mpcabi/thread/context.hpp>
++#include <mpcabi/thread/error.hpp>
+ #include <mpcabi/thread/event.hpp>
+ #include <mpcabi/thread/local_mutex.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
+diff --git a/include/mpcabi/thread/error.hpp b/include/mpcabi/thread/error.hpp
+new file mode 100644
+index 0000000..f14b579
+--- /dev/null
++++ b/include/mpcabi/thread/error.hpp
+@@ -0,0 +1,21 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++#pragma once
++
++#include <mpcabi/config.hpp>
++#include <stdexcept>
++
++namespace mpcabi::thread
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    /// Error raised while creating or opening a synchronization primitive.
++    class SharedSyncError final : public std::runtime_error
++    {
++      public:
++        explicit SharedSyncError(const char* message) : std::runtime_error{message} {}
++    };
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::thread
+diff --git a/include/mpcabi/thread/shared_sync.hpp b/include/mpcabi/thread/legacy/shared_sync.hpp
+similarity index 90%
+rename from include/mpcabi/thread/shared_sync.hpp
+rename to include/mpcabi/thread/legacy/shared_sync.hpp
+index 2c89d21..7052bf8 100644
+--- a/include/mpcabi/thread/shared_sync.hpp
++++ b/include/mpcabi/thread/legacy/shared_sync.hpp
+@@ -2,7 +2,9 @@
+ // SPDX-License-Identifier: MIT
+ 
+ /// \file
+-/// \brief Platform-neutral declarations for process-shared synchronization primitives.
++/// Process-shared mutex, condition variable and event used by the current listener, channel and runtime. They are
++/// not part of the public API and go away with the transport rewrite; new code uses <mpcabi/thread/shared_mutex.hpp>
++/// and <mpcabi/thread/wait_word.hpp>.
+ 
+ #pragma once
+ 
+@@ -12,11 +14,11 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <mpcabi/config.hpp>
++#include <mpcabi/thread/error.hpp>
+ #include <mpcabi/thread/local_mutex.hpp>
+ #include <new>
+-#include <stdexcept>
+ 
+-namespace mpcabi::thread
++namespace mpcabi::thread::legacy
+ {
+     MPCABI_BEGIN_NAMESPACE
+ 
+@@ -30,14 +32,6 @@ namespace mpcabi::thread
+     /// Reserved native storage bytes for the platform shared condition variable object.
+     constexpr std::size_t SharedConditionVariableNativeBytes = 128U;
+ 
+-    /// Error raised while constructing a process-shared synchronization primitive.
+-    class SharedSyncError final : public std::runtime_error
+-    {
+-      public:
+-        /// Creates an error with a short diagnostic message.
+-        explicit SharedSyncError(const char* message) : std::runtime_error{message} {}
+-    };
+-
+     /// Describes the priority-inversion mitigation used by a shared mutex.
+     enum class SharedPriorityProtocol
+     {
+@@ -49,8 +43,8 @@ namespace mpcabi::thread
+     // The native storage members below intentionally raise the alignment of these
+     // shared-memory wire objects. MSVC C4324 reports the resulting ABI padding;
+     // that padding is required, so suppress only this warning at the declarations.
+-#    pragma warning(push)
+-#    pragma warning(disable : 4324)
++#pragma warning(push)
++#pragma warning(disable : 4324)
+ #endif
+ 
+     /// Stores a process-shared priority-aware mutex object in shared memory.
+@@ -86,7 +80,7 @@ namespace mpcabi::thread
+     };
+ 
+ #if defined(_MSC_VER)
+-#    pragma warning(pop)
++#pragma warning(pop)
+ #endif
+ 
+     /// Stores a process-shared manual-reset event object in shared memory.
+@@ -221,12 +215,5 @@ namespace mpcabi::thread
+         SharedEventWord* word_;
+     };
+ 
+-    using SharedMutexWord = SharedPriorityMutexWord;
+-    using SharedMutexRef = SharedPriorityMutexRef;
+-    using SharedMutexGuard = LockGuard<SharedPriorityMutexRef>;
+-
+-    /// Initializes a process-shared mutex stored in shared memory.
+-    void initializeSharedMutex(SharedMutexWord& word, const char* name);
+-
+     MPCABI_END_NAMESPACE
+-} // namespace mpcabi::thread
++} // namespace mpcabi::thread::legacy
+diff --git a/include/mpcabi/thread/detail/shared_sync_initialization.hpp b/include/mpcabi/thread/legacy/shared_sync_initialization.hpp
+similarity index 93%
+rename from include/mpcabi/thread/detail/shared_sync_initialization.hpp
+rename to include/mpcabi/thread/legacy/shared_sync_initialization.hpp
+index 183a715..4eb6d32 100644
+--- a/include/mpcabi/thread/detail/shared_sync_initialization.hpp
++++ b/include/mpcabi/thread/legacy/shared_sync_initialization.hpp
+@@ -2,18 +2,18 @@
+ // SPDX-License-Identifier: MIT
+ 
+ /// \file
+-/// \brief Internal helpers for process-shared synchronization initialization.
++/// One-time initialization helpers of the legacy process-shared synchronization words.
+ 
+ #pragma once
+ 
+ #include <atomic>
+ #include <cstdint>
+ #include <mpcabi/config.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
+ #include <new>
+ #include <thread>
+ 
+-namespace mpcabi::thread::detail
++namespace mpcabi::thread::legacy::detail
+ {
+     MPCABI_BEGIN_NAMESPACE
+ 
+@@ -26,8 +26,7 @@ namespace mpcabi::thread::detail
+     };
+ 
+     /// Returns the integer representation stored in shared-sync initialization atomics.
+-    constexpr std::uint32_t sharedSyncInitializationStateValue(
+-        const SharedSyncInitializationState state) noexcept
++    constexpr std::uint32_t sharedSyncInitializationStateValue(const SharedSyncInitializationState state) noexcept
+     {
+         return static_cast<std::uint32_t>(state);
+     }
+@@ -119,4 +118,4 @@ namespace mpcabi::thread::detail
+     }
+ 
+     MPCABI_END_NAMESPACE
+-} // namespace mpcabi::thread::detail
++} // namespace mpcabi::thread::legacy::detail
+diff --git a/include/mpcabi/thread/local_mutex.hpp b/include/mpcabi/thread/local_mutex.hpp
+index 2ef3377..dd4c80e 100644
+--- a/include/mpcabi/thread/local_mutex.hpp
++++ b/include/mpcabi/thread/local_mutex.hpp
+@@ -12,10 +12,12 @@ namespace mpcabi::thread
+ {
+     MPCABI_BEGIN_NAMESPACE
+ 
+-    /// Owns a process-local priority-aware mutex.
++    /// Owns a process-local mutex.
+     ///
+-    /// Construction validates and configures the native mutex object. Locking, try-locking, and unlocking are noexcept;
+-    /// native failures after construction are treated as broken invariants and terminate the process.
++    /// POSIX: uses PTHREAD_PRIO_INHERIT when mpcabi is configured with MPCABI_POSIX_PRIORITY_INHERITANCE=1 and the
++    /// platform accepts it, a plain mutex otherwise. Windows: a critical section.
++    /// Locking, try-locking, and unlocking are noexcept; native failures after construction are treated as broken
++    /// invariants and terminate the process.
+     class LocalMutex final
+     {
+       public:
+diff --git a/src/heap/shared_heap.cpp b/src/heap/shared_heap.cpp
+index 3784fdd..3921183 100644
+--- a/src/heap/shared_heap.cpp
++++ b/src/heap/shared_heap.cpp
+@@ -580,8 +580,8 @@ namespace mpcabi::heap
+             throw HeapError{HeapErrorCode::InvalidArgument, "malloc size alignment overflow"};
+         }
+         const std::size_t requested = alignUp(bytes, DefaultAlignment);
+-        thread::SharedPriorityMutexRef lock{control_->lock};
+-        thread::SharedPriorityMutexGuard guard{lock};
++        thread::legacy::SharedPriorityMutexRef lock{control_->lock};
++        thread::legacy::SharedPriorityMutexGuard guard{lock};
+         refreshMappings();
+         void* pointer = allocateLocked(requested);
+         if (pointer != nullptr)
+@@ -623,8 +623,8 @@ namespace mpcabi::heap
+         {
+             return;
+         }
+-        thread::SharedPriorityMutexRef lock{control_->lock};
+-        thread::SharedPriorityMutexGuard guard{lock};
++        thread::legacy::SharedPriorityMutexRef lock{control_->lock};
++        thread::legacy::SharedPriorityMutexGuard guard{lock};
+         for (std::size_t index = 0U; index < segments_.size(); ++index)
+         {
+             if (containsInSegment(index, pointer))
+@@ -834,11 +834,11 @@ namespace mpcabi::heap
+             os::reconstructSharedInitializationState(control_->initState,
+                                                        os::SharedInitializationState::Initializing);
+             new (&control_->layoutVersion) std::atomic<std::uint32_t>{HeapLayoutVersion};
+-            thread::prepareSharedPriorityMutexWordStorage(control_->lock);
++            thread::legacy::prepareSharedPriorityMutexWordStorage(control_->lock);
+             HeapObjectName lockName{};
+             lockName.append(name_.data());
+             lockName.append(".heap.lock");
+-            thread::initializeSharedPriorityMutex(control_->lock, requireDerivedName(lockName).c_str());
++            thread::legacy::initializeSharedPriorityMutex(control_->lock, requireDerivedName(lockName).c_str());
+             control_->reservedBytes = toU64(reservedBytes);
+             control_->segmentBytes = toU64(segmentBytes);
+             control_->fixedBaseAddress = fixedBaseAddressValue(fixedBaseAddress);
+@@ -858,8 +858,8 @@ namespace mpcabi::heap
+                 record.pageCount = 0U;
+                 new (&record.committed) std::atomic<std::uint32_t>{0U};
+             }
+-            thread::SharedPriorityMutexRef lock{control_->lock};
+-            thread::SharedPriorityMutexGuard guard{lock};
++            thread::legacy::SharedPriorityMutexRef lock{control_->lock};
++            thread::legacy::SharedPriorityMutexGuard guard{lock};
+             if (!growLocked())
+             {
+                 throw HeapError{HeapErrorCode::RuntimeError, "shared heap failed to create its initial segment"};
+diff --git a/src/os/posix/event.cpp b/src/os/posix/event.cpp
+index 9a2e66c..4a986b7 100644
+--- a/src/os/posix/event.cpp
++++ b/src/os/posix/event.cpp
+@@ -6,7 +6,7 @@
+ 
+ #include <exception>
+ #include <mpcabi/os/event.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/error.hpp>
+ #include <pthread.h>
+ 
+ namespace mpcabi::os
+@@ -33,12 +33,18 @@ namespace mpcabi::os
+         {
+             throw mpcabi::thread::SharedSyncError{"pthread_mutexattr_init failed"};
+         }
+-        if (::pthread_mutexattr_setprotocol(&mutexAttributes, PTHREAD_PRIO_INHERIT) != 0)
++#if MPCABI_POSIX_PRIORITY_INHERITANCE
++        // Priority inheritance is best effort: a platform that refuses it gets a plain mutex.
++        const bool inherit = ::pthread_mutexattr_setprotocol(&mutexAttributes, PTHREAD_PRIO_INHERIT) == 0;
++#else
++        const bool inherit = false;
++#endif
++        int result = ::pthread_mutex_init(&impl_->mutex, &mutexAttributes);
++        if ((result != 0) && inherit && (::pthread_mutexattr_setprotocol(&mutexAttributes, PTHREAD_PRIO_NONE) == 0))
+         {
+-            static_cast<void>(::pthread_mutexattr_destroy(&mutexAttributes));
+-            throw mpcabi::thread::SharedSyncError{"pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT) failed"};
++            result = ::pthread_mutex_init(&impl_->mutex, &mutexAttributes);
+         }
+-        if (::pthread_mutex_init(&impl_->mutex, &mutexAttributes) != 0)
++        if (result != 0)
+         {
+             static_cast<void>(::pthread_mutexattr_destroy(&mutexAttributes));
+             throw mpcabi::thread::SharedSyncError{"pthread_mutex_init failed"};
+diff --git a/src/thread/shared_sync_common.cpp b/src/thread/legacy_shared_sync_common.cpp
+similarity index 88%
+rename from src/thread/shared_sync_common.cpp
+rename to src/thread/legacy_shared_sync_common.cpp
+index e420c6a..4e6432e 100644
+--- a/src/thread/shared_sync_common.cpp
++++ b/src/thread/legacy_shared_sync_common.cpp
+@@ -4,10 +4,10 @@
+ /// \file
+ /// \brief Implements platform-independent shared synchronization members.
+ 
+-#include <mpcabi/thread/shared_sync.hpp>
+-#include <mpcabi/thread/detail/shared_sync_initialization.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync_initialization.hpp>
+ 
+-namespace mpcabi::thread
++namespace mpcabi::thread::legacy
+ {
+     MPCABI_BEGIN_NAMESPACE
+ 
+@@ -85,11 +85,5 @@ namespace mpcabi::thread
+         return true;
+     }
+ 
+-    /// \brief Implements initializeSharedMutex.
+-    void initializeSharedMutex(SharedMutexWord& word, const char* const name)
+-    {
+-        initializeSharedPriorityMutex(word, name);
+-    }
+-
+     MPCABI_END_NAMESPACE
+-} // namespace mpcabi::thread
++} // namespace mpcabi::thread::legacy
+diff --git a/src/thread/posix/shared_sync.cpp b/src/thread/posix/legacy_shared_sync.cpp
+similarity index 96%
+rename from src/thread/posix/shared_sync.cpp
+rename to src/thread/posix/legacy_shared_sync.cpp
+index 0549f77..367547f 100644
+--- a/src/thread/posix/shared_sync.cpp
++++ b/src/thread/posix/legacy_shared_sync.cpp
+@@ -5,11 +5,12 @@
+ #include <chrono>
+ #include <ctime>
+ #include <exception>
+-#include <mpcabi/thread/detail/shared_sync_initialization.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync_initialization.hpp>
+ #include <pthread.h>
++#include <unistd.h>
+ 
+-namespace mpcabi::thread
++namespace mpcabi::thread::legacy
+ {
+     MPCABI_BEGIN_NAMESPACE
+ 
+@@ -29,6 +30,9 @@ namespace mpcabi::thread
+ #else
+         constexpr clockid_t ConditionClock = CLOCK_REALTIME;
+ #endif
++#if defined(__linux__)
++        static_assert(ConditionClock == CLOCK_MONOTONIC, "condition waits must use CLOCK_MONOTONIC deadlines");
++#endif
+ 
+         pthread_mutex_t* nativeMutex(SharedPriorityMutexWord& word) noexcept
+         {
+@@ -245,4 +249,4 @@ namespace mpcabi::thread
+     }
+ 
+     MPCABI_END_NAMESPACE
+-} // namespace mpcabi::thread
++} // namespace mpcabi::thread::legacy
+diff --git a/src/thread/posix/local_mutex.cpp b/src/thread/posix/local_mutex.cpp
+index bc0e77b..3725552 100644
+--- a/src/thread/posix/local_mutex.cpp
++++ b/src/thread/posix/local_mutex.cpp
+@@ -6,8 +6,8 @@
+ 
+ #include <cerrno>
+ #include <exception>
++#include <mpcabi/thread/error.hpp>
+ #include <mpcabi/thread/local_mutex.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
+ #include <new>
+ #include <pthread.h>
+ 
+@@ -29,14 +29,18 @@ namespace mpcabi::thread
+             native_ = nullptr;
+             throw SharedSyncError{"pthread_mutexattr_init failed"};
+         }
+-        if (::pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT) != 0)
++#if MPCABI_POSIX_PRIORITY_INHERITANCE
++        // Priority inheritance is best effort: a platform that refuses it gets a plain mutex.
++        const bool inherit = ::pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT) == 0;
++#else
++        const bool inherit = false;
++#endif
++        int result = ::pthread_mutex_init(&native_->mutex, &attributes);
++        if ((result != 0) && inherit && (::pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_NONE) == 0))
+         {
+-            static_cast<void>(::pthread_mutexattr_destroy(&attributes));
+-            delete native_;
+-            native_ = nullptr;
+-            throw SharedSyncError{"pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT) failed"};
++            result = ::pthread_mutex_init(&native_->mutex, &attributes);
+         }
+-        if (::pthread_mutex_init(&native_->mutex, &attributes) != 0)
++        if (result != 0)
+         {
+             static_cast<void>(::pthread_mutexattr_destroy(&attributes));
+             delete native_;
+diff --git a/src/thread/windows/shared_sync.cpp b/src/thread/windows/legacy_shared_sync.cpp
+similarity index 97%
+rename from src/thread/windows/shared_sync.cpp
+rename to src/thread/windows/legacy_shared_sync.cpp
+index 2c57fd3..b6dda87 100644
+--- a/src/thread/windows/shared_sync.cpp
++++ b/src/thread/windows/legacy_shared_sync.cpp
+@@ -5,11 +5,11 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <exception>
+-#include <mpcabi/thread/detail/shared_sync_initialization.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync_initialization.hpp>
+ #include <windows.h>
+ 
+-namespace mpcabi::thread
++namespace mpcabi::thread::legacy
+ {
+     MPCABI_BEGIN_NAMESPACE
+ 
+@@ -244,4 +244,4 @@ namespace mpcabi::thread
+     }
+ 
+     MPCABI_END_NAMESPACE
+-} // namespace mpcabi::thread
++} // namespace mpcabi::thread::legacy
+diff --git a/tests/multiprocess_peer.cpp b/tests/multiprocess_peer.cpp
+index dd1019f..6ab9902 100644
+--- a/tests/multiprocess_peer.cpp
++++ b/tests/multiprocess_peer.cpp
+@@ -13,7 +13,7 @@
+ #include <mpcabi/os/shared_memory.hpp>
+ #include <mpcabi/os/virtual_memory.hpp>
+ #include <mpcabi/rpc.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
+ #include <new>
+ #include <string>
+ #include <string_view>
+@@ -85,7 +85,7 @@ namespace
+     struct FaultInfo final
+     {
+         std::atomic<std::uint64_t> magic;
+-        mpcabi::thread::SharedEventWord stopEvent;
++        mpcabi::thread::legacy::SharedEventWord stopEvent;
+         std::uint64_t reservedBytes;
+         std::uint64_t segmentBytes;
+         std::uint64_t fixedBaseAddress;
+@@ -482,7 +482,7 @@ namespace
+         const std::array<char, mpcabi::MaxEndpointNameBytes> sessionEndpoint = connector.connect();
+         mpcabi::os::SharedMemory memory = openSessionStateForTest(sessionEndpoint.data());
+         auto* const state = static_cast<mpcabi::ChannelState*>(memory.data());
+-        mpcabi::thread::SharedPriorityMutexRef mutex{state->clientToServer.mutex};
++        mpcabi::thread::legacy::SharedPriorityMutexRef mutex{state->clientToServer.mutex};
+         mutex.lock();
+         std::_Exit(67);
+     }
+@@ -582,7 +582,7 @@ namespace
+         mpcabi::os::SharedMemory infoMemory = mpcabi::os::SharedMemory::createNew(infoName, sizeof(FaultInfo));
+         auto* const info = static_cast<FaultInfo*>(infoMemory.data());
+         new (&info->magic) std::atomic<std::uint64_t>{0U};
+-        mpcabi::thread::initializeSharedEvent(info->stopEvent, (infoName + ".stop").c_str(), false);
++        mpcabi::thread::legacy::initializeSharedEvent(info->stopEvent, (infoName + ".stop").c_str(), false);
+         info->reservedBytes = static_cast<std::uint64_t>(FaultReservedBytes);
+         info->segmentBytes = static_cast<std::uint64_t>(FaultSegmentBytes);
+         info->fixedBaseAddress = static_cast<std::uint64_t>(mpcabi::detail::addressFromPointer(window.base()));
+@@ -591,7 +591,7 @@ namespace
+         info->reserved = 0U;
+         info->magic.store(FaultInfoMagic, std::memory_order_release);
+ 
+-        mpcabi::thread::SharedEventRef stopEvent{info->stopEvent};
++        mpcabi::thread::legacy::SharedEventRef stopEvent{info->stopEvent};
+         stopEvent.wait();
+         return EXIT_SUCCESS;
+     }
+@@ -696,7 +696,7 @@ namespace
+         {
+             return EXIT_FAILURE;
+         }
+-        mpcabi::thread::SharedEventRef stopEvent{info->stopEvent};
++        mpcabi::thread::legacy::SharedEventRef stopEvent{info->stopEvent};
+         stopEvent.set();
+         return EXIT_SUCCESS;
+     }
+diff --git a/tests/test_rpc.cpp b/tests/test_rpc.cpp
+index 6e62876..762f8da 100644
+--- a/tests/test_rpc.cpp
++++ b/tests/test_rpc.cpp
+@@ -994,8 +994,8 @@ TEST(Rpc, ListenerConnectTimeoutUsesOneTotalDeadline)
+         mpcabi::os::SharedMemory::openExisting(mpcabi::Listener::listenerName(endpoint.c_str()),
+                                                sizeof(mpcabi::ListenerState));
+     auto* const state = static_cast<mpcabi::ListenerState*>(memory.data());
+-    mpcabi::thread::SharedPriorityMutexRef mutex{state->mutex};
+-    mpcabi::thread::SharedConditionVariableRef acceptedCondition{state->acceptedCondition};
++    mpcabi::thread::legacy::SharedPriorityMutexRef mutex{state->mutex};
++    mpcabi::thread::legacy::SharedConditionVariableRef acceptedCondition{state->acceptedCondition};
+     std::atomic<bool> stop{false};
+     std::thread notifier{[&mutex, &acceptedCondition, &stop]()
+                          {
+@@ -1036,7 +1036,7 @@ TEST(Rpc, ListenerStopClosesPendingClientWithoutWaitingForTimeout)
+         mpcabi::os::SharedMemory::openExisting(mpcabi::Listener::listenerName(endpoint.c_str()),
+                                                sizeof(mpcabi::ListenerState));
+     auto* const state = static_cast<mpcabi::ListenerState*>(memory.data());
+-    mpcabi::thread::SharedEventRef requestEvent{state->requestEvent};
++    mpcabi::thread::legacy::SharedEventRef requestEvent{state->requestEvent};
+     std::atomic<bool> failed{false};
+     std::atomic<int> elapsedMilliseconds{0};
+     std::thread client{[&endpoint, &failed]()
+diff --git a/tests/test_thread.cpp b/tests/test_thread.cpp
+index a944335..c399624 100644
+--- a/tests/test_thread.cpp
++++ b/tests/test_thread.cpp
+@@ -2,8 +2,8 @@
+ #include <chrono>
+ #include <gtest/gtest.h>
+ #include <mpcabi/thread.hpp>
+-#include <mpcabi/thread/detail/shared_sync_initialization.hpp>
+-#include <mpcabi/thread/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync.hpp>
++#include <mpcabi/thread/legacy/shared_sync_initialization.hpp>
+ #include <string>
+ #include <thread>
+ 
+@@ -24,12 +24,12 @@ TEST(Thread, AllowsExplicitThreadContextOverride)
+ 
+ TEST(Thread, SharedPriorityMutexWorksWithStdLockGuard)
+ {
+-    mpcabi::thread::SharedPriorityMutexWord word{};
+-    mpcabi::thread::initializeSharedPriorityMutex(word, "mpcabi.thread.mutex");
+-    mpcabi::thread::SharedPriorityMutexRef mutex{word};
++    mpcabi::thread::legacy::SharedPriorityMutexWord word{};
++    mpcabi::thread::legacy::initializeSharedPriorityMutex(word, "mpcabi.thread.mutex");
++    mpcabi::thread::legacy::SharedPriorityMutexRef mutex{word};
+     int value = 0;
+     {
+-        mpcabi::thread::SharedPriorityMutexGuard guard{mutex};
++        mpcabi::thread::legacy::SharedPriorityMutexGuard guard{mutex};
+         value = 42;
+     }
+     EXPECT_EQ(value, 42);
+@@ -37,9 +37,9 @@ TEST(Thread, SharedPriorityMutexWorksWithStdLockGuard)
+ 
+ TEST(Thread, SharedEventRefUnblocksWaiter)
+ {
+-    mpcabi::thread::SharedEventWord word{};
+-    mpcabi::thread::initializeSharedEvent(word, "mpcabi.thread.event", false);
+-    mpcabi::thread::SharedEventRef event{word};
++    mpcabi::thread::legacy::SharedEventWord word{};
++    mpcabi::thread::legacy::initializeSharedEvent(word, "mpcabi.thread.event", false);
++    mpcabi::thread::legacy::SharedEventRef event{word};
+     bool completed = false;
+     std::thread waiter{[&event, &completed]()
+                        {
+@@ -53,12 +53,12 @@ TEST(Thread, SharedEventRefUnblocksWaiter)
+ 
+ TEST(Thread, SharedConditionVariableRefUnblocksWaiter)
+ {
+-    mpcabi::thread::SharedPriorityMutexWord mutexWord{};
+-    mpcabi::thread::SharedConditionVariableWord conditionWord{};
+-    mpcabi::thread::initializeSharedPriorityMutex(mutexWord, "mpcabi.thread.condition.mutex");
+-    mpcabi::thread::initializeSharedConditionVariable(conditionWord, "mpcabi.thread.condition");
+-    mpcabi::thread::SharedPriorityMutexRef mutex{mutexWord};
+-    mpcabi::thread::SharedConditionVariableRef condition{conditionWord};
++    mpcabi::thread::legacy::SharedPriorityMutexWord mutexWord{};
++    mpcabi::thread::legacy::SharedConditionVariableWord conditionWord{};
++    mpcabi::thread::legacy::initializeSharedPriorityMutex(mutexWord, "mpcabi.thread.condition.mutex");
++    mpcabi::thread::legacy::initializeSharedConditionVariable(conditionWord, "mpcabi.thread.condition");
++    mpcabi::thread::legacy::SharedPriorityMutexRef mutex{mutexWord};
++    mpcabi::thread::legacy::SharedConditionVariableRef condition{conditionWord};
+     bool ready = false;
+     std::thread waiter{[&mutex, &condition, &ready]()
+                        {
+@@ -79,12 +79,12 @@ TEST(Thread, SharedConditionVariableRefUnblocksWaiter)
+ 
+ TEST(Thread, SharedConditionVariableRefNotifyAllUnblocksAllWaiters)
+ {
+-    mpcabi::thread::SharedPriorityMutexWord mutexWord{};
+-    mpcabi::thread::SharedConditionVariableWord conditionWord{};
+-    mpcabi::thread::initializeSharedPriorityMutex(mutexWord, "mpcabi.thread.notify_all.mutex");
+-    mpcabi::thread::initializeSharedConditionVariable(conditionWord, "mpcabi.thread.notify_all.condition");
+-    mpcabi::thread::SharedPriorityMutexRef mutex{mutexWord};
+-    mpcabi::thread::SharedConditionVariableRef condition{conditionWord};
++    mpcabi::thread::legacy::SharedPriorityMutexWord mutexWord{};
++    mpcabi::thread::legacy::SharedConditionVariableWord conditionWord{};
++    mpcabi::thread::legacy::initializeSharedPriorityMutex(mutexWord, "mpcabi.thread.notify_all.mutex");
++    mpcabi::thread::legacy::initializeSharedConditionVariable(conditionWord, "mpcabi.thread.notify_all.condition");
++    mpcabi::thread::legacy::SharedPriorityMutexRef mutex{mutexWord};
++    mpcabi::thread::legacy::SharedConditionVariableRef condition{conditionWord};
+     bool ready = false;
+     std::atomic<int> completed{0};
+     auto waiterFunction = [&mutex, &condition, &ready, &completed]()
+@@ -111,9 +111,9 @@ TEST(Thread, SharedConditionVariableRefNotifyAllUnblocksAllWaiters)
+ 
+ TEST(Thread, SharedEventResetRequiresSecondSet)
+ {
+-    mpcabi::thread::SharedEventWord word{};
+-    mpcabi::thread::initializeSharedEvent(word, "mpcabi.thread.event.reset", true);
+-    mpcabi::thread::SharedEventRef event{word};
++    mpcabi::thread::legacy::SharedEventWord word{};
++    mpcabi::thread::legacy::initializeSharedEvent(word, "mpcabi.thread.event.reset", true);
++    mpcabi::thread::legacy::SharedEventRef event{word};
+     event.reset();
+     std::atomic<int> completed{0};
+     std::thread waiter{[&event, &completed]()
+@@ -130,20 +130,20 @@ TEST(Thread, SharedEventResetRequiresSecondSet)
+ 
+ TEST(Thread, SharedPriorityMutexReportsPriorityInheritanceProtocol)
+ {
+-    mpcabi::thread::SharedPriorityMutexWord word{};
+-    mpcabi::thread::initializeSharedPriorityMutex(word, "mpcabi.thread.priority.protocol");
+-    mpcabi::thread::SharedPriorityMutexRef mutex{word};
+-    EXPECT_TRUE(mutex.protocol() == mpcabi::thread::SharedPriorityProtocol::PriorityInheritance);
++    mpcabi::thread::legacy::SharedPriorityMutexWord word{};
++    mpcabi::thread::legacy::initializeSharedPriorityMutex(word, "mpcabi.thread.priority.protocol");
++    mpcabi::thread::legacy::SharedPriorityMutexRef mutex{word};
++    EXPECT_TRUE(mutex.protocol() == mpcabi::thread::legacy::SharedPriorityProtocol::PriorityInheritance);
+ }
+ 
+ TEST(Thread, SharedConditionVariableNotifyOneWakesOneWaiter)
+ {
+-    mpcabi::thread::SharedPriorityMutexWord mutexWord{};
+-    mpcabi::thread::SharedConditionVariableWord conditionWord{};
+-    mpcabi::thread::initializeSharedPriorityMutex(mutexWord, "mpcabi.thread.notify_one.mutex");
+-    mpcabi::thread::initializeSharedConditionVariable(conditionWord, "mpcabi.thread.notify_one.condition");
+-    mpcabi::thread::SharedPriorityMutexRef mutex{mutexWord};
+-    mpcabi::thread::SharedConditionVariableRef condition{conditionWord};
++    mpcabi::thread::legacy::SharedPriorityMutexWord mutexWord{};
++    mpcabi::thread::legacy::SharedConditionVariableWord conditionWord{};
++    mpcabi::thread::legacy::initializeSharedPriorityMutex(mutexWord, "mpcabi.thread.notify_one.mutex");
++    mpcabi::thread::legacy::initializeSharedConditionVariable(conditionWord, "mpcabi.thread.notify_one.condition");
++    mpcabi::thread::legacy::SharedPriorityMutexRef mutex{mutexWord};
++    mpcabi::thread::legacy::SharedConditionVariableRef condition{conditionWord};
+     bool ready = false;
+     std::atomic<int> completed{0};
+     auto waiterFunction = [&mutex, &condition, &ready, &completed]()
+@@ -175,10 +175,10 @@ TEST(Thread, SharedConditionVariableNotifyOneWakesOneWaiter)
+ 
+ TEST(Thread, SharedEventWaitForIgnoresNotificationsUntilPredicateOrTimeout)
+ {
+-    mpcabi::thread::SharedEventWord word{};
+-    mpcabi::thread::initializeSharedEvent(word, "mpcabi.thread.event.predicate_timeout", false);
+-    mpcabi::thread::SharedEventRef event{word};
+-    mpcabi::thread::SharedConditionVariableRef condition{word.condition};
++    mpcabi::thread::legacy::SharedEventWord word{};
++    mpcabi::thread::legacy::initializeSharedEvent(word, "mpcabi.thread.event.predicate_timeout", false);
++    mpcabi::thread::legacy::SharedEventRef event{word};
++    mpcabi::thread::legacy::SharedConditionVariableRef condition{word.condition};
+     std::atomic<bool> stop{false};
+     std::thread notifier{[&condition, &stop]()
+                          {
+@@ -203,37 +203,37 @@ TEST(Thread, SharedEventWaitForIgnoresNotificationsUntilPredicateOrTimeout)
+ 
+ TEST(Thread, FailedSharedSyncInitializerCanBeRetriedByWaitingContender)
+ {
+-    using State = mpcabi::thread::detail::SharedSyncInitializationState;
++    using State = mpcabi::thread::legacy::detail::SharedSyncInitializationState;
+     std::atomic<std::uint32_t> initialized{
+-        mpcabi::thread::detail::sharedSyncInitializationStateValue(State::Initializing)};
++        mpcabi::thread::legacy::detail::sharedSyncInitializationStateValue(State::Initializing)};
+     std::atomic<bool> acquired{false};
+ 
+     std::thread contender{[&initialized, &acquired]()
+                           {
+-                              acquired.store(mpcabi::thread::detail::beginSharedSyncInitialization(initialized),
++                              acquired.store(mpcabi::thread::legacy::detail::beginSharedSyncInitialization(initialized),
+                                              std::memory_order_release);
+                           }};
+     std::this_thread::sleep_for(std::chrono::milliseconds{10});
+-    mpcabi::thread::detail::publishSharedSyncUninitialized(initialized);
++    mpcabi::thread::legacy::detail::publishSharedSyncUninitialized(initialized);
+     contender.join();
+ 
+     EXPECT_TRUE(acquired.load(std::memory_order_acquire));
+-    mpcabi::thread::detail::publishSharedSyncInitialized(initialized);
++    mpcabi::thread::legacy::detail::publishSharedSyncInitialized(initialized);
+ }
+ 
+ #if defined(_WIN32)
+ TEST(Thread, LegacySharedSyncNamesThatDoNotFitAreRejected)
+ {
+-    const std::string name(mpcabi::thread::MaxSharedSyncNameBytes, 'n');
+-    mpcabi::thread::SharedPriorityMutexWord mutexWord{};
+-    EXPECT_THROW(mpcabi::thread::initializeSharedPriorityMutex(mutexWord, name.c_str()),
++    const std::string name(mpcabi::thread::legacy::MaxSharedSyncNameBytes, 'n');
++    mpcabi::thread::legacy::SharedPriorityMutexWord mutexWord{};
++    EXPECT_THROW(mpcabi::thread::legacy::initializeSharedPriorityMutex(mutexWord, name.c_str()),
+                  mpcabi::thread::SharedSyncError);
+-    const std::string almost(mpcabi::thread::MaxSharedSyncNameBytes - 4U, 'c');
+-    mpcabi::thread::SharedConditionVariableWord conditionWord{};
+-    EXPECT_THROW(mpcabi::thread::initializeSharedConditionVariable(conditionWord, almost.c_str()),
++    const std::string almost(mpcabi::thread::legacy::MaxSharedSyncNameBytes - 4U, 'c');
++    mpcabi::thread::legacy::SharedConditionVariableWord conditionWord{};
++    EXPECT_THROW(mpcabi::thread::legacy::initializeSharedConditionVariable(conditionWord, almost.c_str()),
+                  mpcabi::thread::SharedSyncError);
+-    mpcabi::thread::initializeSharedPriorityMutex(mutexWord, "mpcabi.thread.legacy.name.retry");
+-    mpcabi::thread::SharedPriorityMutexRef mutex{mutexWord};
+-    mpcabi::thread::SharedPriorityMutexGuard guard{mutex};
++    mpcabi::thread::legacy::initializeSharedPriorityMutex(mutexWord, "mpcabi.thread.legacy.name.retry");
++    mpcabi::thread::legacy::SharedPriorityMutexRef mutex{mutexWord};
++    mpcabi::thread::legacy::SharedPriorityMutexGuard guard{mutex};
+ }
+ #endif
+-- 
+2.54.0.windows.1
+

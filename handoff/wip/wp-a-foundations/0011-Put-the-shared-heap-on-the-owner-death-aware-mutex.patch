@@ -1,0 +1,1134 @@
+From 4aeee4aadc05ca49e51cd654175c739d84c78d1a Mon Sep 17 00:00:00 2001
+From: Plumerault <rdlab@unveil-instruments.com>
+Date: Tue, 6 Oct 2026 16:08:05 +0200
+Subject: [PATCH 11/15] Put the shared heap on the owner-death-aware mutex
+
+The heap keeps one SharedMutexRef for its lifetime instead of opening
+the lock on every call. When the previous lock owner died, the next
+locker maps every listed segment and checks the allocator: the control
+table, each segment's block chain (tiling, links, no adjacent free
+blocks) and its free lists and bitmaps. A consistent heap is kept with
+markConsistent(); an inconsistent one is poisoned. On a retired heap
+malloc and calloc return nullptr and free does nothing; all three set
+the new last error Abandoned (LastErrorCode::Abandoned,
+mpcabi_error_abandoned = 8). Nothing throws from free. The C API keeps
+that error instead of clearing it after the call.
+
+Layout version 2: the control block records its segment table capacity
+(a mismatch names MPCABI_MAX_HEAP_SEGMENT_COUNT and both values), and
+segment records no longer store object names. Openers map the whole
+control object and validate the header before the table.
+
+heap::detail::HeapTestAccess::lockAndAbandon is a test hook that takes
+the lock and returns holding it, optionally breaking a block header.
+Tests: a lock owner thread dying with consistent and with broken
+metadata, and a child process killed inside the critical section
+(recovered and retired) through the C API.
+
+---
+ include/mpcabi/c_api/error.h           |   6 +-
+ include/mpcabi/detail/last_error.hpp   |   5 +-
+ include/mpcabi/heap/detail/testing.hpp |  25 ++
+ include/mpcabi/heap/limits.hpp         |   4 +
+ include/mpcabi/heap/shared_heap.hpp    |  44 ++-
+ include/mpcabi/heap/shared_structs.hpp |  22 +-
+ src/c_api/error.cpp                    |   2 +
+ src/heap/c_api.cpp                     |   6 +-
+ src/heap/shared_heap.cpp               | 381 ++++++++++++++++++-------
+ tests/CMakeLists.txt                   |   8 +-
+ tests/sync_child.cpp                   |  24 ++
+ tests/test_c_abi_contract.cpp          |   1 +
+ tests/test_heap.cpp                    | 136 ++++++++-
+ 13 files changed, 546 insertions(+), 118 deletions(-)
+ create mode 100644 include/mpcabi/heap/detail/testing.hpp
+
+diff --git a/include/mpcabi/c_api/error.h b/include/mpcabi/c_api/error.h
+index 7b3ebc5..669f702 100644
+--- a/include/mpcabi/c_api/error.h
++++ b/include/mpcabi/c_api/error.h
+@@ -39,7 +39,11 @@ extern "C"
+         mpcabi_error_os_error = 6,
+ 
+         /** An unspecified runtime error occurred. */
+-        mpcabi_error_runtime_error = 7
++        mpcabi_error_runtime_error = 7,
++
++        /** A process died while it held shared state, and that state could not be recovered (for example a heap
++         * retired after its lock owner died mid-operation). */
++        mpcabi_error_abandoned = 8
+     } mpcabi_error_code;
+ 
+     /** Returns the last error code recorded by this thread. */
+diff --git a/include/mpcabi/detail/last_error.hpp b/include/mpcabi/detail/last_error.hpp
+index 44843a6..bcf1f29 100644
+--- a/include/mpcabi/detail/last_error.hpp
++++ b/include/mpcabi/detail/last_error.hpp
+@@ -38,7 +38,10 @@ namespace mpcabi::detail
+         OsError = 6,
+ 
+         /// An unspecified runtime error occurred.
+-        RuntimeError = 7
++        RuntimeError = 7,
++
++        /// A process died while it held shared state, and that state could not be recovered.
++        Abandoned = 8
+     };
+ 
+     /// Stores one thread-local C ABI last-error value without dynamic allocation.
+diff --git a/include/mpcabi/heap/detail/testing.hpp b/include/mpcabi/heap/detail/testing.hpp
+new file mode 100644
+index 0000000..d4dc614
+--- /dev/null
++++ b/include/mpcabi/heap/detail/testing.hpp
+@@ -0,0 +1,25 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++/// \file
++/// Test hooks for heap owner-death recovery. Not part of the API.
++
++#pragma once
++
++#include <mpcabi/config.hpp>
++#include <mpcabi/heap/shared_heap.hpp>
++
++namespace mpcabi::heap::detail
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    struct HeapTestAccess final
++    {
++        /// Locks the heap and returns still holding the lock, like a process that dies inside a heap operation.
++        /// With `corrupt`, also breaks the first block header of the first segment, so the next locker finds the
++        /// allocator inconsistent and retires the heap. Returns false when the lock was not acquired.
++        static bool lockAndAbandon(SharedHeap& heap, bool corrupt) noexcept;
++    };
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::heap::detail
+diff --git a/include/mpcabi/heap/limits.hpp b/include/mpcabi/heap/limits.hpp
+index 41b123b..331d4ee 100644
+--- a/include/mpcabi/heap/limits.hpp
++++ b/include/mpcabi/heap/limits.hpp
+@@ -42,6 +42,10 @@ namespace mpcabi::heap
+     /// (MPCABI_MAX_FAULT_MAPPED_HEAPS).
+     constexpr std::size_t MaxFaultMappedHeaps = MPCABI_MAX_FAULT_MAPPED_HEAPS;
+ 
++    /// Layout version of HeapControlBlock and the segment metadata. 2: owner-death-aware lock, segment capacity
++    /// field, no segment names in shared memory.
++    constexpr std::uint32_t HeapLayoutVersion = 2U;
++
+     /// Magic value used to identify a shared heap control block.
+     constexpr std::uint64_t HeapControlMagic = UINT64_C(0x4D50434845415031);
+ 
+diff --git a/include/mpcabi/heap/shared_heap.hpp b/include/mpcabi/heap/shared_heap.hpp
+index c52bb6b..7993c20 100644
+--- a/include/mpcabi/heap/shared_heap.hpp
++++ b/include/mpcabi/heap/shared_heap.hpp
+@@ -2,13 +2,14 @@
+ // SPDX-License-Identifier: MIT
+ 
+ /// \file
+-/// \brief Declares the public mpcabi API from shared_heap.hpp.
++/// Fixed-address shared heaps whose raw pointers are valid in every process that maps them.
+ 
+ #pragma once
+ 
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
++#include <memory>
+ #include <mpcabi/config.hpp>
+ #include <mpcabi/heap/error.hpp>
+ #include <mpcabi/heap/fault_mapping.hpp>
+@@ -16,11 +17,20 @@
+ #include <mpcabi/heap/shared_structs.hpp>
+ #include <mpcabi/os/shared_memory.hpp>
+ #include <mpcabi/os/virtual_memory.hpp>
+-#include <mpcabi/thread/legacy/shared_sync.hpp>
++#include <mpcabi/thread/shared_mutex.hpp>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+ 
++namespace mpcabi::heap::detail
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    struct HeapTestAccess;
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::heap::detail
++
+ namespace mpcabi::heap
+ {
+     MPCABI_BEGIN_NAMESPACE
+@@ -86,13 +96,16 @@ namespace mpcabi::heap
+         /// Reads the fixed-address layout published by an existing server-owned heap.
+         static SharedHeapFixedLayout fixedLayoutOfExistingServerHeap(std::string_view name);
+ 
+-        /// Allocates memory from the shared heap.
++        /// Allocates memory from the shared heap. Returns nullptr with last error Abandoned (LastErrorCode,
++        /// mpcabi_error_abandoned) when the heap was retired because a process died inside a heap operation and left
++        /// the allocator inconsistent; throws HeapError for invalid arguments and exhaustion.
+         void* malloc(std::size_t bytes);
+ 
+-        /// Allocates zero-initialized memory from the shared heap.
++        /// Allocates zero-initialized memory from the shared heap; failures as for malloc().
+         void* calloc(std::size_t count, std::size_t bytes);
+ 
+-        /// Releases memory allocated by this logical heap.
++        /// Releases memory allocated by this logical heap. On a retired heap it does nothing and sets last error
++        /// Abandoned.
+         void free(void* pointer) noexcept;
+ 
+         /// Returns the logical heap name.
+@@ -120,10 +133,26 @@ namespace mpcabi::heap
+         /// Returns the fixed base address used by raw-pointer mode, or nullptr for an invalid heap.
+         void* fixedBaseAddress() const noexcept;
+ 
+-        /// Returns true when mapped allocator metadata satisfies basic structural invariants.
++        /// Returns true when the control block and the mapped segments satisfy the allocator invariants: block
++        /// chains, free lists and bitmaps agree, and no two free blocks are adjacent.
+         bool checkInvariants() const noexcept;
+ 
+       private:
++        friend struct detail::HeapTestAccess;
++
++        /// Maps a validated control block of an existing heap.
++        static os::SharedMemory openControl(const char* name, HeapControlBlock*& control);
++
++        /// Opens the heap lock; the control block is initialized or validated.
++        void openLock();
++
++        /// Turns the lock result into permission to touch the allocator. After an owner death it checks the
++        /// allocator and keeps the heap (markConsistent) or retires it (poison). Sets last error Abandoned and
++        /// returns false for a retired heap.
++        bool enterLocked(thread::SharedMutexGuard& guard) noexcept;
++
++        /// Maps every listed segment and checks the invariants after the previous lock owner died.
++        bool recoverAfterOwnerDeath() noexcept;
+         /// Creates a mapped heap handle from a control mapping.
+         SharedHeap(const char* name, os::SharedMemory controlMemory, HeapControlBlock* control, bool ownsStorage);
+ 
+@@ -186,6 +215,9 @@ namespace mpcabi::heap
+ 
+         /// Mapped heap segments, MaxHeapSegmentCount entries for a mapped heap and none for an empty handle.
+         std::vector<os::SharedMemory> segments_;
++
++        /// Handle on control_->lock, opened once for the lifetime of the mapping.
++        std::unique_ptr<thread::SharedMutexRef> lock_;
+     };
+ 
+     /// Owns a server-side shared heap whose raw pointers are valid in every attached process.
+diff --git a/include/mpcabi/heap/shared_structs.hpp b/include/mpcabi/heap/shared_structs.hpp
+index d9eac40..26bddd3 100644
+--- a/include/mpcabi/heap/shared_structs.hpp
++++ b/include/mpcabi/heap/shared_structs.hpp
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: MIT
+ 
+ /// \file
+-/// \brief Declares the public mpcabi API from shared_structs.hpp.
++/// Shared-memory layout of a heap: control block, segment headers and block headers.
+ 
+ #pragma once
+ 
+@@ -12,7 +12,7 @@
+ #include <cstdint>
+ #include <mpcabi/config.hpp>
+ #include <mpcabi/heap/limits.hpp>
+-#include <mpcabi/thread/legacy/shared_sync.hpp>
++#include <mpcabi/thread/shared_mutex.hpp>
+ #include <type_traits>
+ 
+ namespace mpcabi::heap
+@@ -31,10 +31,7 @@ namespace mpcabi::heap
+         /// Segment byte size.
+         std::uint64_t bytes;
+ 
+-        /// Segment shared-memory object name. Kept once per segment; page metadata stores only ids.
+-        std::array<char, MaxHeapNameBytes> name;
+-
+-        /// Segment object id used to derive the shared-memory object name from the heap name.
++        /// Equal to `index`. Segment object names are derived from the heap name and the index, never stored here.
+         std::uint32_t objectId;
+ 
+         /// First logical page index owned by this segment.
+@@ -56,11 +53,18 @@ namespace mpcabi::heap
+         /// Initialization state used to serialize construction across processes.
+         std::atomic<std::uint32_t> initState;
+ 
+-        /// Heap layout version expected by this build.
++        /// HeapLayoutVersion of the creator.
+         std::atomic<std::uint32_t> layoutVersion;
+ 
+-        /// Process-shared heap metadata lock.
+-        thread::legacy::SharedPriorityMutexWord lock;
++        /// Capacity of `segments` in the creator (its MPCABI_MAX_HEAP_SEGMENT_COUNT). Everything before `segments`
++        /// has the same layout for every capacity, so openers compare it before using the table.
++        std::uint32_t segmentCapacity;
++
++        std::uint32_t reserved;
++
++        /// Heap metadata lock. A process that dies holding it makes the next locker check the allocator: the heap
++        /// recovers when the metadata is consistent and is retired otherwise.
++        thread::SharedMutexWord lock;
+ 
+         /// Maximum logical bytes that the heap may grow to.
+         std::uint64_t reservedBytes;
+diff --git a/src/c_api/error.cpp b/src/c_api/error.cpp
+index 497444a..a0de4ea 100644
+--- a/src/c_api/error.cpp
++++ b/src/c_api/error.cpp
+@@ -30,6 +30,8 @@ namespace
+             return mpcabi_error_os_error;
+         case mpcabi::detail::LastErrorCode::RuntimeError:
+             return mpcabi_error_runtime_error;
++        case mpcabi::detail::LastErrorCode::Abandoned:
++            return mpcabi_error_abandoned;
+         }
+         return mpcabi_error_runtime_error;
+     }
+diff --git a/src/heap/c_api.cpp b/src/heap/c_api.cpp
+index e9ca2b3..20d9fdd 100644
+--- a/src/heap/c_api.cpp
++++ b/src/heap/c_api.cpp
+@@ -118,9 +118,9 @@ namespace
+         }
+         try
+         {
+-            void* const pointer = body(*handle);
++            // Cleared first: a heap that fails without throwing (a retired heap) records its own error.
+             mpcabi::detail::clearLastError();
+-            return pointer;
++            return body(*handle);
+         }
+         catch (const mpcabi::heap::HeapError& exception)
+         {
+@@ -275,8 +275,8 @@ extern "C" void mpcabi_heap_free(mpcabi_heap_handle* const handle, void* const p
+ {
+     if (handle != nullptr)
+     {
+-        handle->heap.free(pointer);
+         mpcabi::detail::clearLastError();
++        handle->heap.free(pointer);
+     }
+     else
+     {
+diff --git a/src/heap/shared_heap.cpp b/src/heap/shared_heap.cpp
+index 3921183..83090fd 100644
+--- a/src/heap/shared_heap.cpp
++++ b/src/heap/shared_heap.cpp
+@@ -8,15 +8,19 @@
+ #include <chrono>
+ #include <cstring>
+ #include <limits>
++#include <memory>
+ #include <mpcabi/detail/address.hpp>
++#include <mpcabi/detail/last_error.hpp>
+ #include <mpcabi/detail/object_representation.hpp>
+ #include <mpcabi/detail/static_string.hpp>
+ #include <mpcabi/heap/detail/layout_access.hpp>
++#include <mpcabi/heap/detail/testing.hpp>
+ #include <mpcabi/heap/fault_mapping.hpp>
+ #include <mpcabi/heap/shared_heap.hpp>
+ #include <mpcabi/os/name.hpp>
+ #include <mpcabi/os/shared_initialization.hpp>
+ #include <new>
++#include <string>
+ #include <thread>
+ 
+ #if defined(_WIN32)
+@@ -44,9 +48,9 @@ namespace mpcabi::heap
+             return value > (std::numeric_limits<std::size_t>::max() - (alignment - 1U));
+         }
+ 
+-        /// Heap control-block layout version.
+-        constexpr std::uint32_t HeapLayoutVersion = 1U;
+-
++        /// Bytes an opener reads before it knows the creator's layout: magic, initState, layoutVersion and
++        /// segmentCapacity, which sit at the same offsets for every configuration.
++        constexpr std::size_t ControlHeaderProbeBytes = 64U;
+         /// Converts a size to uint64_t after prior validation.
+         std::uint64_t toU64(const std::size_t value) noexcept
+         {
+@@ -71,13 +75,20 @@ namespace mpcabi::heap
+             return static_cast<std::uint64_t>(mpcabi::detail::addressFromPointer(fixedBaseAddress));
+         }
+ 
+-        /// Throws when a heap control block uses an unsupported layout version.
++        /// Throws when a heap control block uses another layout version or segment table capacity.
+         void requireSupportedHeapLayout(const HeapControlBlock& control)
+         {
+             if (control.layoutVersion.load(std::memory_order_acquire) != HeapLayoutVersion)
+             {
+                 throw HeapError{HeapErrorCode::ProtocolMismatch, "shared heap layout version mismatch"};
+             }
++            if (control.segmentCapacity != toU32(MaxHeapSegmentCount))
++            {
++                const std::string message = "MPCABI_MAX_HEAP_SEGMENT_COUNT: heap " +
++                                            std::to_string(control.segmentCapacity) + ", this process " +
++                                            std::to_string(MaxHeapSegmentCount);
++                throw HeapError{HeapErrorCode::ProtocolMismatch, message.c_str()};
++            }
+         }
+ 
+         /// Throws when a control block does not publish a usable fixed base address.
+@@ -85,8 +96,7 @@ namespace mpcabi::heap
+         {
+             if ((control.fixedAddressRequired == 0U) || (control.fixedBaseAddress == 0U))
+             {
+-                throw HeapError{HeapErrorCode::ProtocolMismatch,
+-                                "shared heap does not publish a fixed base address"};
++                throw HeapError{HeapErrorCode::ProtocolMismatch, "shared heap does not publish a fixed base address"};
+             }
+         }
+ 
+@@ -343,6 +353,142 @@ namespace mpcabi::heap
+             clearTlsfBitsIfEmpty(segment, index);
+         }
+ 
++        /// True when the control block's segment table is consistent with its segment count.
++        bool controlIsConsistent(const HeapControlBlock& control) noexcept
++        {
++            if (control.magic.load(std::memory_order_acquire) != HeapControlMagic)
++            {
++                return false;
++            }
++            const std::size_t count = static_cast<std::size_t>(control.segmentCount.load(std::memory_order_acquire));
++            const std::size_t maxSegments = static_cast<std::size_t>(control.maxSegments);
++            if ((maxSegments == 0U) || (maxSegments > MaxHeapSegmentCount) || (count > maxSegments))
++            {
++                return false;
++            }
++            for (std::size_t index = 0U; index < control.segments.size(); ++index)
++            {
++                const SegmentRecord& record = control.segments[index];
++                const bool active = record.active.load(std::memory_order_acquire) != 0U;
++                if (index >= count)
++                {
++                    // An active record past the count is a segment whose creation was cut short.
++                    if (active)
++                    {
++                        return false;
++                    }
++                    continue;
++                }
++                if ((!active) || (record.committed.load(std::memory_order_acquire) == 0U) ||
++                    (record.index != toU32(index)) || (record.objectId != toU32(index)) ||
++                    (record.bytes != control.segmentBytes))
++                {
++                    return false;
++                }
++            }
++            return true;
++        }
++
++        /// True when a mapped segment's block chain, free lists and bitmaps agree with each other.
++        bool segmentIsConsistent(const void* const data, const std::size_t bytes, const std::size_t index) noexcept
++        {
++            const auto* const base = detail::constBytes(data);
++            const auto* const header = static_cast<const SegmentHeader*>(data);
++            if ((header->magic != HeapSegmentMagic) || (header->index != toU32(index)) ||
++                (header->bytes != toU64(bytes)) || (header->firstBlockOffset < sizeof(SegmentHeader)) ||
++                (header->firstBlockOffset >= header->bytes))
++            {
++                return false;
++            }
++            const std::size_t maximumBlockCount = bytes / sizeof(BlockHeader);
++
++            // Physical chain: blocks tile the segment, links agree, and no two free blocks touch (free coalesces).
++            std::uint64_t current = header->firstBlockOffset;
++            std::uint64_t previous = 0U;
++            std::size_t visited = 0U;
++            std::size_t freeBlocks = 0U;
++            bool previousFree = false;
++            while (current != 0U)
++            {
++                if ((current >= bytes) || ((bytes - current) < sizeof(BlockHeader)))
++                {
++                    return false;
++                }
++                const BlockHeader* const block = detail::blockAt(base, current);
++                const std::uint64_t end = current + sizeof(BlockHeader) + block->payloadBytes;
++                if ((block->magic != HeapBlockMagic) || (block->previousOffset != previous) ||
++                    (block->payloadBytes > (bytes - current - sizeof(BlockHeader))) ||
++                    ((block->nextOffset != 0U) && (block->nextOffset != end)) ||
++                    ((block->nextOffset == 0U) && (end != bytes)))
++                {
++                    return false;
++                }
++                const bool isFree = block->free != 0U;
++                if ((isFree && previousFree) ||
++                    ((!isFree) && ((block->previousFreeOffset != 0U) || (block->nextFreeOffset != 0U))))
++                {
++                    return false;
++                }
++                freeBlocks += isFree ? 1U : 0U;
++                previousFree = isFree;
++                previous = current;
++                current = block->nextOffset;
++                ++visited;
++                if (visited > maximumBlockCount)
++                {
++                    return false;
++                }
++            }
++
++            // Free lists: every listed block is free and sized for its list, links agree, bitmaps match.
++            std::size_t listed = 0U;
++            for (std::size_t first = 0U; first < TlsfFirstLevelCount; ++first)
++            {
++                const bool firstBit = ((header->firstLevelBitmap >> first) & 1U) != 0U;
++                if (firstBit != (header->secondLevelBitmap[first] != 0U))
++                {
++                    return false;
++                }
++                for (std::size_t second = 0U; second < TlsfSecondLevelCount; ++second)
++                {
++                    const std::uint64_t head = header->freeListHeads[first][second];
++                    const bool secondBit = ((header->secondLevelBitmap[first] >> second) & 1U) != 0U;
++                    if (secondBit != (head != 0U))
++                    {
++                        return false;
++                    }
++                    std::uint64_t node = head;
++                    std::uint64_t previousNode = 0U;
++                    std::size_t steps = 0U;
++                    while (node != 0U)
++                    {
++                        if ((node < header->firstBlockOffset) || (node >= bytes) ||
++                            ((bytes - node) < sizeof(BlockHeader)))
++                        {
++                            return false;
++                        }
++                        const BlockHeader* const block = detail::blockAt(base, node);
++                        const TlsfIndex expected = mapSizeToTlsfIndex(static_cast<std::size_t>(block->payloadBytes));
++                        if ((block->magic != HeapBlockMagic) || (block->free == 0U) ||
++                            (block->previousFreeOffset != previousNode) || (expected.first != first) ||
++                            (expected.second != second))
++                        {
++                            return false;
++                        }
++                        ++listed;
++                        ++steps;
++                        if (steps > maximumBlockCount)
++                        {
++                            return false;
++                        }
++                        previousNode = node;
++                        node = block->nextFreeOffset;
++                    }
++                }
++            }
++            return listed == freeBlocks;
++        }
++
+         /// Finds the first free block with enough payload space.
+         BlockHeader* findFreeBlock(SegmentHeader& segment, unsigned char* const base, const std::size_t bytes) noexcept
+         {
+@@ -370,7 +516,8 @@ namespace mpcabi::heap
+     } // namespace
+ 
+     /// \brief Implements SharedHeap::SharedHeap.
+-    SharedHeap::SharedHeap() noexcept : name_{}, controlMemory_{}, control_{nullptr}, ownsStorage_{false}, segments_{}
++    SharedHeap::SharedHeap() noexcept
++        : name_{}, controlMemory_{}, control_{nullptr}, ownsStorage_{false}, segments_{}, lock_{}
+     {
+     }
+ 
+@@ -378,7 +525,7 @@ namespace mpcabi::heap
+     SharedHeap::SharedHeap(const char* const name, os::SharedMemory controlMemory, HeapControlBlock* const control,
+                            const bool ownsStorage)
+         : name_{}, controlMemory_{std::move(controlMemory)}, control_{control}, ownsStorage_{ownsStorage},
+-          segments_(MaxHeapSegmentCount)
++          segments_(MaxHeapSegmentCount), lock_{}
+     {
+         copyName(name_, name);
+     }
+@@ -395,7 +542,7 @@ namespace mpcabi::heap
+     /// \brief Implements SharedHeap::SharedHeap.
+     SharedHeap::SharedHeap(SharedHeap&& other) noexcept
+         : name_{other.name_}, controlMemory_{std::move(other.controlMemory_)}, control_{other.control_},
+-          ownsStorage_{other.ownsStorage_}, segments_{std::move(other.segments_)}
++          ownsStorage_{other.ownsStorage_}, segments_{std::move(other.segments_)}, lock_{std::move(other.lock_)}
+     {
+         other.control_ = nullptr;
+         other.ownsStorage_ = false;
+@@ -415,6 +562,7 @@ namespace mpcabi::heap
+             control_ = other.control_;
+             ownsStorage_ = other.ownsStorage_;
+             segments_ = std::move(other.segments_);
++            lock_ = std::move(other.lock_);
+             other.control_ = nullptr;
+             other.ownsStorage_ = false;
+         }
+@@ -467,19 +615,86 @@ namespace mpcabi::heap
+         }
+         validateCreateParameters(reservedBytes, segmentBytes, maxSegments);
+ 
+-        os::SharedMemory controlMemory = createOnly
+-                                             ? os::SharedMemory::createNew(controlName(name).c_str(),
+-                                                                           sizeof(HeapControlBlock))
+-                                             : os::SharedMemory::createOrOpen(controlName(name).c_str(),
+-                                                                               sizeof(HeapControlBlock));
++        os::SharedMemory controlMemory =
++            createOnly ? os::SharedMemory::createNew(controlName(name).c_str(), sizeof(HeapControlBlock))
++                       : os::SharedMemory::createOrOpen(controlName(name).c_str(), sizeof(HeapControlBlock));
+         const bool ownsStorage = createOnly ? true : controlMemory.ownsName();
+         auto* const control = static_cast<HeapControlBlock*>(controlMemory.data());
+         SharedHeap heap{name, std::move(controlMemory), control, ownsStorage};
+         heap.initializeControl(reservedBytes, segmentBytes, maxSegments, fixedBaseAddress);
++        heap.openLock();
+         heap.activateFaultMappedHeap();
+         return heap;
+     }
+ 
++    os::SharedMemory SharedHeap::openControl(const char* const name, HeapControlBlock*& control)
++    {
++        os::SharedMemory controlMemory{};
++        try
++        {
++            controlMemory = os::SharedMemory::openExisting(controlName(name).c_str());
++        }
++        catch (const std::exception&)
++        {
++            throw HeapError{HeapErrorCode::OsError, "shared heap does not exist"};
++        }
++        if (controlMemory.size() < ControlHeaderProbeBytes)
++        {
++            throw HeapError{HeapErrorCode::ProtocolMismatch, "shared heap control block is too small"};
++        }
++        control = static_cast<HeapControlBlock*>(controlMemory.data());
++        waitForExistingControlReady(*control);
++        requireSupportedHeapLayout(*control);
++        if (controlMemory.size() < sizeof(HeapControlBlock))
++        {
++            throw HeapError{HeapErrorCode::ProtocolMismatch, "shared heap control block is too small"};
++        }
++        return controlMemory;
++    }
++
++    void SharedHeap::openLock()
++    {
++        lock_ = std::make_unique<thread::SharedMutexRef>(control_->lock, controlName(name_.data()).c_str(), 0U);
++    }
++
++    bool SharedHeap::recoverAfterOwnerDeath() noexcept
++    {
++        try
++        {
++            refreshMappings();
++        }
++        catch (...)
++        {
++            return false;
++        }
++        return checkInvariants();
++    }
++
++    bool SharedHeap::enterLocked(thread::SharedMutexGuard& guard) noexcept
++    {
++        switch (guard.result())
++        {
++        case thread::LockResult::Acquired:
++            return true;
++        case thread::LockResult::OwnerDied:
++            if (recoverAfterOwnerDeath())
++            {
++                guard.markConsistent();
++                return true;
++            }
++            guard.poison();
++            mpcabi::detail::setLastError(mpcabi::detail::LastErrorCode::Abandoned,
++                                         "shared heap retired: a process died inside a heap operation and left the "
++                                         "allocator inconsistent");
++            return false;
++        case thread::LockResult::Poisoned:
++            break;
++        }
++        mpcabi::detail::setLastError(mpcabi::detail::LastErrorCode::Abandoned,
++                                     "shared heap retired: a process died inside a heap operation");
++        return false;
++    }
++
+     /// \brief Implements activateFaultMappedHeap.
+     void SharedHeap::activateFaultMappedHeap()
+     {
+@@ -520,18 +735,8 @@ namespace mpcabi::heap
+     SharedHeapFixedLayout SharedHeap::fixedLayoutOfExistingServerHeap(const char* const name)
+     {
+         requireValidHeapName(name);
+-        os::SharedMemory controlMemory{};
+-        try
+-        {
+-            controlMemory = os::SharedMemory::openExisting(controlName(name).c_str(), sizeof(HeapControlBlock));
+-        }
+-        catch (const std::exception&)
+-        {
+-            throw HeapError{HeapErrorCode::OsError, "shared heap does not exist"};
+-        }
+-        auto* const control = static_cast<HeapControlBlock*>(controlMemory.data());
+-        waitForExistingControlReady(*control);
+-        requireSupportedHeapLayout(*control);
++        HeapControlBlock* control = nullptr;
++        const os::SharedMemory controlMemory = openControl(name, control);
+         requirePublishedFixedBaseAddress(*control);
+         return SharedHeapFixedLayout{
+             mpcabi::detail::pointerFromAddress<void>(static_cast<std::uintptr_t>(control->fixedBaseAddress)),
+@@ -546,20 +751,11 @@ namespace mpcabi::heap
+         {
+             throw HeapError{HeapErrorCode::InvalidArgument, "fixed-base heap requires a non-null base address"};
+         }
+-        os::SharedMemory controlMemory{};
+-        try
+-        {
+-            controlMemory = os::SharedMemory::openExisting(controlName(name).c_str(), sizeof(HeapControlBlock));
+-        }
+-        catch (const std::exception&)
+-        {
+-            throw HeapError{HeapErrorCode::OsError, "shared heap does not exist"};
+-        }
+-        auto* const control = static_cast<HeapControlBlock*>(controlMemory.data());
+-        waitForExistingControlReady(*control);
+-        requireSupportedHeapLayout(*control);
++        HeapControlBlock* control = nullptr;
++        os::SharedMemory controlMemory = openControl(name, control);
+         requireFixedBaseAddress(*control, fixedBaseAddress);
+         SharedHeap heap{name, std::move(controlMemory), control, false};
++        heap.openLock();
+         heap.activateFaultMappedHeap();
+         return heap;
+     }
+@@ -580,8 +776,11 @@ namespace mpcabi::heap
+             throw HeapError{HeapErrorCode::InvalidArgument, "malloc size alignment overflow"};
+         }
+         const std::size_t requested = alignUp(bytes, DefaultAlignment);
+-        thread::legacy::SharedPriorityMutexRef lock{control_->lock};
+-        thread::legacy::SharedPriorityMutexGuard guard{lock};
++        thread::SharedMutexGuard guard{*lock_};
++        if (!enterLocked(guard))
++        {
++            return nullptr;
++        }
+         refreshMappings();
+         void* pointer = allocateLocked(requested);
+         if (pointer != nullptr)
+@@ -623,8 +822,11 @@ namespace mpcabi::heap
+         {
+             return;
+         }
+-        thread::legacy::SharedPriorityMutexRef lock{control_->lock};
+-        thread::legacy::SharedPriorityMutexGuard guard{lock};
++        thread::SharedMutexGuard guard{*lock_};
++        if (!enterLocked(guard))
++        {
++            return;
++        }
+         for (std::size_t index = 0U; index < segments_.size(); ++index)
+         {
+             if (containsInSegment(index, pointer))
+@@ -722,55 +924,18 @@ namespace mpcabi::heap
+     /// \brief Implements checkInvariants.
+     bool SharedHeap::checkInvariants() const noexcept
+     {
+-        if ((control_ == nullptr) || (control_->magic.load(std::memory_order_acquire) != HeapControlMagic))
++        if ((control_ == nullptr) || (!controlIsConsistent(*control_)))
+         {
+             return false;
+         }
+         const std::size_t count = static_cast<std::size_t>(control_->segmentCount.load(std::memory_order_acquire));
+-        if (count > MaxHeapSegmentCount)
+-        {
+-            return false;
+-        }
+-        for (std::size_t index = 0U; index < count; ++index)
++        for (std::size_t index = 0U; (index < count) && (index < segments_.size()); ++index)
+         {
+-            if (!segments_[index].valid())
+-            {
+-                continue;
+-            }
+-            const auto* const base = detail::constBytes(segments_[index].data());
+-            const auto* const header = static_cast<const SegmentHeader*>(segments_[index].data());
+-            if ((header->magic != HeapSegmentMagic) || (header->index != toU32(index)) ||
+-                (header->bytes != toU64(segments_[index].size())) || (header->firstBlockOffset >= header->bytes))
++            if (segments_[index].valid() &&
++                (!segmentIsConsistent(segments_[index].data(), segments_[index].size(), index)))
+             {
+                 return false;
+             }
+-            std::uint64_t current = header->firstBlockOffset;
+-            std::uint64_t previous = 0U;
+-            std::size_t visited = 0U;
+-            const std::size_t maximumBlockCount = segments_[index].size() / sizeof(BlockHeader);
+-            while (current != 0U)
+-            {
+-                if ((current + sizeof(BlockHeader)) > segments_[index].size())
+-                {
+-                    return false;
+-                }
+-                const BlockHeader* const block = detail::blockAt(base, current);
+-                if ((block == nullptr) || (block->magic != HeapBlockMagic) || (block->previousOffset != previous))
+-                {
+-                    return false;
+-                }
+-                if ((current + sizeof(BlockHeader) + block->payloadBytes) > segments_[index].size())
+-                {
+-                    return false;
+-                }
+-                previous = current;
+-                current = block->nextOffset;
+-                ++visited;
+-                if (visited > maximumBlockCount)
+-                {
+-                    return false;
+-                }
+-            }
+         }
+         return true;
+     }
+@@ -823,22 +988,18 @@ namespace mpcabi::heap
+             os::acquireSharedInitialization(control_->initState, control_->magic, HeapControlMagic);
+         if (role == os::SharedInitializationRole::Opener)
+         {
+-            requireMatchingExistingCreateOptions(*control_, reservedBytes, segmentBytes, maxSegments,
+-                                                 fixedBaseAddress);
++            requireMatchingExistingCreateOptions(*control_, reservedBytes, segmentBytes, maxSegments, fixedBaseAddress);
+             return;
+         }
+         try
+         {
+             mpcabi::detail::zeroBytes(control_, sizeof(HeapControlBlock));
+             new (&control_->magic) std::atomic<std::uint64_t>{0U};
+-            os::reconstructSharedInitializationState(control_->initState,
+-                                                       os::SharedInitializationState::Initializing);
++            os::reconstructSharedInitializationState(control_->initState, os::SharedInitializationState::Initializing);
+             new (&control_->layoutVersion) std::atomic<std::uint32_t>{HeapLayoutVersion};
+-            thread::legacy::prepareSharedPriorityMutexWordStorage(control_->lock);
+-            HeapObjectName lockName{};
+-            lockName.append(name_.data());
+-            lockName.append(".heap.lock");
+-            thread::legacy::initializeSharedPriorityMutex(control_->lock, requireDerivedName(lockName).c_str());
++            control_->segmentCapacity = toU32(MaxHeapSegmentCount);
++            control_->reserved = 0U;
++            thread::initializeSharedMutexWord(control_->lock);
+             control_->reservedBytes = toU64(reservedBytes);
+             control_->segmentBytes = toU64(segmentBytes);
+             control_->fixedBaseAddress = fixedBaseAddressValue(fixedBaseAddress);
+@@ -852,14 +1013,12 @@ namespace mpcabi::heap
+                 new (&record.active) std::atomic<unsigned int>{0U};
+                 record.index = toU32(index);
+                 record.bytes = 0U;
+-                record.name.fill('\0');
+                 record.objectId = toU32(index);
+                 record.firstPageIndex = 0U;
+                 record.pageCount = 0U;
+                 new (&record.committed) std::atomic<std::uint32_t>{0U};
+             }
+-            thread::legacy::SharedPriorityMutexRef lock{control_->lock};
+-            thread::legacy::SharedPriorityMutexGuard guard{lock};
++            // The control block is not published yet, so no other process can take the lock.
+             if (!growLocked())
+             {
+                 throw HeapError{HeapErrorCode::RuntimeError, "shared heap failed to create its initial segment"};
+@@ -939,7 +1098,6 @@ namespace mpcabi::heap
+         SegmentRecord& record = control_->segments[count];
+         record.index = toU32(count);
+         record.bytes = toU64(segmentBytesValue);
+-        copyName(record.name, name.c_str());
+         record.objectId = toU32(count);
+         record.firstPageIndex =
+             firstPageIndexOf(count, segmentBytesValue, static_cast<std::size_t>(control_->pageBytes));
+@@ -1262,3 +1420,34 @@ namespace mpcabi::heap
+ 
+     MPCABI_END_NAMESPACE
+ } // namespace mpcabi::heap
++
++namespace mpcabi::heap::detail
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    bool HeapTestAccess::lockAndAbandon(SharedHeap& heap, const bool corrupt) noexcept
++    {
++        if (heap.lock_ == nullptr)
++        {
++            return false;
++        }
++        const thread::LockResult result = heap.lock_->lock();
++        if (result == thread::LockResult::Poisoned)
++        {
++            return false;
++        }
++        if (result == thread::LockResult::OwnerDied)
++        {
++            heap.lock_->markConsistent();
++        }
++        if (corrupt && (!heap.segments_.empty()) && heap.segments_[0U].valid())
++        {
++            auto* const base = mutableBytes(heap.segments_[0U].data());
++            const auto* const header = static_cast<const SegmentHeader*>(heap.segments_[0U].data());
++            blockAt(base, header->firstBlockOffset)->magic = 0U;
++        }
++        return true;
++    }
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::heap::detail
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d28249c..bf530e9 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -65,8 +65,14 @@ set(MPCABI_HEAP_TEST_SOURCES test_heap.cpp)
+ if(NOT WIN32)
+     list(APPEND MPCABI_HEAP_TEST_SOURCES test_heap_posix.cpp)
+ endif()
+-mpcabi_add_library_test(mpcabi_heap_tests heap ${MPCABI_HEAP_TEST_SOURCES})
++mpcabi_add_library_test(mpcabi_heap_tests heap ${MPCABI_HEAP_TEST_SOURCES} ${MPCABI_TEST_PROCESS_SOURCE})
+ target_link_libraries(mpcabi_heap_tests PRIVATE mpcabi::heap)
++target_include_directories(mpcabi_heap_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
++target_compile_definitions(mpcabi_heap_tests PRIVATE "MPCABI_TEST_SYNC_CHILD=\"$<TARGET_FILE:mpcabi_sync_child>\"")
++add_dependencies(mpcabi_heap_tests mpcabi_sync_child)
++if(WIN32)
++    target_compile_definitions(mpcabi_heap_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
++endif()
+ if(WIN32)
+     target_compile_definitions(
+         mpcabi_heap_tests
+diff --git a/tests/sync_child.cpp b/tests/sync_child.cpp
+index 3aacc5c..4985c5b 100644
+--- a/tests/sync_child.cpp
++++ b/tests/sync_child.cpp
+@@ -10,8 +10,11 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <exception>
++#include <mpcabi/heap/detail/testing.hpp>
++#include <mpcabi/heap/shared_heap.hpp>
+ #include <mpcabi/os/liveness.hpp>
+ #include <mpcabi/os/shared_memory.hpp>
++#include <mpcabi/os/virtual_memory.hpp>
+ #include <mpcabi/thread/shared_mutex.hpp>
+ #include <mpcabi/thread/wait_word.hpp>
+ #include <string>
+@@ -97,6 +100,23 @@ namespace
+         sleepUntilKilled();
+     }
+ 
++    /// Opens the heap, takes its lock (optionally breaking the allocator), reports readiness and waits to be killed.
++    int holdHeapLock(const char* const blockName, const char* const heapName, const bool corrupt)
++    {
++        Block block{blockName};
++        const mpcabi::heap::SharedHeapFixedLayout layout =
++            mpcabi::heap::SharedHeap::fixedLayoutOfExistingServerHeap(heapName);
++        mpcabi::os::VirtualAddressWindow window =
++            mpcabi::os::VirtualAddressWindow::reserveAt(layout.baseAddress, layout.reservedBytes);
++        mpcabi::heap::SharedHeap heap = mpcabi::heap::SharedHeap::openExistingServerHeapAt(heapName, window.base());
++        if (!mpcabi::heap::detail::HeapTestAccess::lockAndAbandon(heap, corrupt))
++        {
++            return 3;
++        }
++        mpcabi::test::publish(block.ready, 1U);
++        sleepUntilKilled();
++    }
++
+     int run(const int argc, char** const argv)
+     {
+         if (argc < 3)
+@@ -117,6 +137,10 @@ namespace
+         {
+             return holdLivenessToken(blockName);
+         }
++        if ((command == "hold-heap") && (argc >= 5))
++        {
++            return holdHeapLock(blockName, argv[3], std::strcmp(argv[4], "corrupt") == 0);
++        }
+         return 2;
+     }
+ } // namespace
+diff --git a/tests/test_c_abi_contract.cpp b/tests/test_c_abi_contract.cpp
+index 98c088b..0616af8 100644
+--- a/tests/test_c_abi_contract.cpp
++++ b/tests/test_c_abi_contract.cpp
+@@ -34,6 +34,7 @@ static_assert(mpcabi_error_protocol_mismatch == 4, "mpcabi_error_protocol_mismat
+ static_assert(mpcabi_error_exhausted == 5, "mpcabi_error_exhausted ABI value changed");
+ static_assert(mpcabi_error_os_error == 6, "mpcabi_error_os_error ABI value changed");
+ static_assert(mpcabi_error_runtime_error == 7, "mpcabi_error_runtime_error ABI value changed");
++static_assert(mpcabi_error_abandoned == 8, "mpcabi_error_abandoned ABI value changed");
+ 
+ static_assert(mpcabi_heap_status_ok == 0, "mpcabi_heap_status_ok ABI value changed");
+ static_assert(mpcabi_heap_status_invalid_argument == 1, "mpcabi_heap_status_invalid_argument ABI value changed");
+diff --git a/tests/test_heap.cpp b/tests/test_heap.cpp
+index 515d212..a4d1578 100644
+--- a/tests/test_heap.cpp
++++ b/tests/test_heap.cpp
+@@ -1,3 +1,6 @@
++#include "support/process.hpp"
++#include "support/sync_test_block.hpp"
++
+ #include <atomic>
+ #include <chrono>
+ #include <cstring>
+@@ -5,14 +8,17 @@
+ #include <gtest/gtest.h>
+ #include <limits>
+ #include <mpcabi/detail/address.hpp>
++#include <mpcabi/detail/last_error.hpp>
+ #include <mpcabi/heap/allocator.hpp>
+ #include <mpcabi/heap/c_api.h>
++#include <mpcabi/heap/detail/testing.hpp>
+ #include <mpcabi/heap/fault_mapping.hpp>
+ #include <mpcabi/heap/shared_heap.hpp>
+ #include <mpcabi/heap/shared_structs.hpp>
+ #include <mpcabi/os/error.hpp>
+ #include <mpcabi/os/shared_initialization.hpp>
+ #include <mpcabi/os/shared_memory.hpp>
++#include <mpcabi/os/virtual_memory.hpp>
+ #include <string>
+ #include <thread>
+ #include <utility>
+@@ -413,7 +419,8 @@ TEST(SharedHeap, FixedLayoutWaitsForInitializationState)
+     new (&control->magic) std::atomic<std::uint64_t>{0U};
+     mpcabi::os::reconstructSharedInitializationState(control->initState,
+                                                      mpcabi::os::SharedInitializationState::Initializing);
+-    new (&control->layoutVersion) std::atomic<std::uint32_t>{1U};
++    new (&control->layoutVersion) std::atomic<std::uint32_t>{mpcabi::heap::HeapLayoutVersion};
++    control->segmentCapacity = static_cast<std::uint32_t>(mpcabi::heap::MaxHeapSegmentCount);
+     control->reservedBytes = reservedBytes;
+     control->segmentBytes = segmentBytes;
+     control->fixedBaseAddress = static_cast<std::uint64_t>(0x10000000U);
+@@ -552,3 +559,130 @@ TEST(SharedHeap, RejectsHeapNamesWhoseDerivedObjectNamesDoNotFit)
+         heap.free(pointer);
+     }
+ }
++
++namespace
++{
++    constexpr std::size_t RecoveryReservedBytes = 65536U;
++    constexpr std::size_t RecoverySegmentBytes = 16384U;
++    constexpr std::size_t RecoverySegments = 4U;
++
++    /// A fixed-address heap mapped without a fault-mapping backend, plus its reserved window.
++    struct OwnedHeap final
++    {
++        explicit OwnedHeap(const std::string& heapName)
++            : window{mpcabi::os::VirtualAddressWindow::reserve(RecoveryReservedBytes)},
++              heap{mpcabi::heap::SharedHeap::createNewAt(heapName, RecoveryReservedBytes, RecoverySegmentBytes,
++                                                         RecoverySegments, window.base())}
++        {
++        }
++
++        mpcabi::os::VirtualAddressWindow window;
++        mpcabi::heap::SharedHeap heap;
++    };
++
++    /// Shared object with the wait words the child uses to report readiness.
++    struct ReadyBlock final
++    {
++        explicit ReadyBlock(const std::string& objectName)
++            : name{objectName},
++              memory{mpcabi::os::SharedMemory::createNew(objectName, mpcabi::test::SyncTestBlockBytes)},
++              block{prepare(memory)}, ready{block->ready, name.c_str(), mpcabi::test::ReadyRole}
++        {
++        }
++
++        static mpcabi::test::SyncTestBlock* prepare(mpcabi::os::SharedMemory& memory) noexcept
++        {
++            auto* const shared = static_cast<mpcabi::test::SyncTestBlock*>(memory.data());
++            mpcabi::thread::initializeSharedWaitWord(shared->ready, 0U);
++            mpcabi::thread::initializeSharedWaitWord(shared->go, 0U);
++            mpcabi::thread::initializeSharedWaitWord(shared->done, 0U);
++            return shared;
++        }
++
++        std::string name;
++        mpcabi::os::SharedMemory memory;
++        mpcabi::test::SyncTestBlock* block;
++        mpcabi::thread::SharedWaitWordRef ready;
++    };
++} // namespace
++
++TEST(SharedHeapRecovery, RecoversWhenTheLockOwnerThreadDiesWithConsistentMetadata)
++{
++    OwnedHeap owned{heapName("recover_thread")};
++    void* const before = owned.heap.malloc(64U);
++    EXPECT_TRUE(before != nullptr);
++    std::thread owner{[&owned]()
++                      { EXPECT_TRUE(mpcabi::heap::detail::HeapTestAccess::lockAndAbandon(owned.heap, false)); }};
++    owner.join();
++
++    mpcabi::detail::clearLastError();
++    void* const after = owned.heap.malloc(64U);
++    EXPECT_TRUE(after != nullptr);
++    EXPECT_TRUE(mpcabi::detail::lastErrorCode() == mpcabi::detail::LastErrorCode::None);
++    owned.heap.free(before);
++    owned.heap.free(after);
++    EXPECT_TRUE(owned.heap.checkInvariants());
++    void* const again = owned.heap.calloc(4U, 16U);
++    EXPECT_TRUE(again != nullptr);
++    owned.heap.free(again);
++}
++
++TEST(SharedHeapRecovery, RetiresTheHeapWhenTheDeadOwnerLeftItInconsistent)
++{
++    OwnedHeap owned{heapName("retire_thread")};
++    void* const before = owned.heap.malloc(64U);
++    EXPECT_TRUE(before != nullptr);
++    std::thread owner{[&owned]()
++                      { EXPECT_TRUE(mpcabi::heap::detail::HeapTestAccess::lockAndAbandon(owned.heap, true)); }};
++    owner.join();
++
++    mpcabi::detail::clearLastError();
++    EXPECT_TRUE(owned.heap.malloc(64U) == nullptr);
++    EXPECT_TRUE(mpcabi::detail::lastErrorCode() == mpcabi::detail::LastErrorCode::Abandoned);
++    mpcabi::detail::clearLastError();
++    owned.heap.free(before);
++    EXPECT_TRUE(mpcabi::detail::lastErrorCode() == mpcabi::detail::LastErrorCode::Abandoned);
++    mpcabi::detail::clearLastError();
++    EXPECT_TRUE(owned.heap.calloc(2U, 8U) == nullptr);
++    EXPECT_TRUE(mpcabi::detail::lastErrorCode() == mpcabi::detail::LastErrorCode::Abandoned);
++}
++
++TEST(SharedHeapRecovery, HandlesAProcessKilledInsideAHeapCriticalSection)
++{
++    for (const bool corrupt : {false, true})
++    {
++        const std::string name = heapName(corrupt ? "killed_corrupt" : "killed_clean");
++        mpcabi_heap_handle* handle = nullptr;
++        EXPECT_EQ(
++            mpcabi_heap_create(name.c_str(), RecoveryReservedBytes, RecoverySegmentBytes, RecoverySegments, &handle),
++            mpcabi_heap_status_ok);
++        void* const before = mpcabi_heap_malloc(handle, 64U);
++        EXPECT_TRUE(before != nullptr);
++
++        ReadyBlock block{name + ".ready"};
++        mpcabi::test::ChildProcess child{MPCABI_TEST_SYNC_CHILD,
++                                         {"hold-heap", block.name, name, corrupt ? "corrupt" : "clean"}};
++        EXPECT_EQ(mpcabi::test::waitForChange(block.ready, 0U, std::chrono::seconds{20}), 1U);
++        child.kill();
++        EXPECT_TRUE(child.waitForExit(std::chrono::seconds{20}).exited);
++
++        void* const after = mpcabi_heap_malloc(handle, 64U);
++        if (corrupt)
++        {
++            EXPECT_TRUE(after == nullptr);
++            EXPECT_EQ(mpcabi_last_error_code(), mpcabi_error_abandoned);
++            EXPECT_TRUE(std::strlen(mpcabi_last_error_message()) > 0U);
++            mpcabi_heap_free(handle, before);
++            EXPECT_EQ(mpcabi_last_error_code(), mpcabi_error_abandoned);
++        }
++        else
++        {
++            EXPECT_TRUE(after != nullptr);
++            EXPECT_EQ(mpcabi_last_error_code(), mpcabi_error_none);
++            mpcabi_heap_free(handle, after);
++            mpcabi_heap_free(handle, before);
++            EXPECT_EQ(mpcabi_last_error_code(), mpcabi_error_none);
++        }
++        mpcabi_heap_destroy(handle);
++    }
++}
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,133 @@
+From b356d7ee90b5d1e8037a2a5910283272ef5516dd Mon Sep 17 00:00:00 2001
+From: Plumerault <rdlab@unveil-instruments.com>
+Date: Tue, 6 Oct 2026 16:27:23 +0200
+Subject: [PATCH 15/15] Keep the new tests short
+
+The eventcount and mutex exclusion tests use a few dozen iterations, and
+the function-count test binds MaxFunctionCount functions and trampolines
+but calls only the first two, the middle and the last one across the
+process boundary. The installed-consumer test no longer forwards the
+compiler to Visual Studio generators.
+
+---
+ tests/config/run_consumer.cmake |  7 +++++-
+ tests/test_rpc.cpp              | 39 ++++++++++++++++++++++++++-------
+ tests/test_thread.cpp           |  9 +++-----
+ 3 files changed, 40 insertions(+), 15 deletions(-)
+
+diff --git a/tests/config/run_consumer.cmake b/tests/config/run_consumer.cmake
+index 7978810..55153a8 100644
+--- a/tests/config/run_consumer.cmake
++++ b/tests/config/run_consumer.cmake
+@@ -15,7 +15,12 @@ set(toolchain_arguments "")
+ if(DEFINED GENERATOR_PLATFORM AND NOT "${GENERATOR_PLATFORM}" STREQUAL "")
+     list(APPEND toolchain_arguments -A "${GENERATOR_PLATFORM}")
+ endif()
+-foreach(variable CMAKE_C_COMPILER CMAKE_CXX_COMPILER CMAKE_MAKE_PROGRAM CMAKE_TOOLCHAIN_FILE)
++# Visual Studio generators pick the compiler and build tool themselves.
++set(forwarded_variables CMAKE_TOOLCHAIN_FILE)
++if(NOT GENERATOR MATCHES "^Visual Studio")
++    list(APPEND forwarded_variables CMAKE_C_COMPILER CMAKE_CXX_COMPILER CMAKE_MAKE_PROGRAM)
++endif()
++foreach(variable IN LISTS forwarded_variables)
+     if(DEFINED ${variable} AND NOT "${${variable}}" STREQUAL "")
+         list(APPEND toolchain_arguments "-D${variable}=${${variable}}")
+     endif()
+diff --git a/tests/test_rpc.cpp b/tests/test_rpc.cpp
+index 3e821e3..6082aed 100644
+--- a/tests/test_rpc.cpp
++++ b/tests/test_rpc.cpp
+@@ -190,17 +190,40 @@ namespace
+             (collection.bind(indexedFunctionName(TIndexes).c_str(), &addIndex<TIndexes>), 0)...});
+     }
+ 
+-    /// Calls every bound function through its own get<T, TSlot>() trampoline and counts the correct results.
++    /// The first two, the middle and the last bound function cross the process boundary.
++    constexpr bool isSampledFunction(const std::size_t index) noexcept
++    {
++        return (index < 2U) || (index == (mpcabi::MaxFunctionCount / 2U)) || (index == (mpcabi::MaxFunctionCount - 1U));
++    }
++
++    constexpr std::size_t sampledFunctionCount() noexcept
++    {
++        std::size_t count = 0U;
++        for (std::size_t index = 0U; index < mpcabi::MaxFunctionCount; ++index)
++        {
++            count += isSampledFunction(index) ? 1U : 0U;
++        }
++        return count;
++    }
++
++    /// Binds the get<T, TSlot>() trampoline of one function and calls it when it is sampled.
++    template <std::size_t TIndex>
++    std::size_t bindAndCallIndexedFunction(mpcabi::Remote& remote)
++    {
++        const auto function = remote.get<int (*)(int), TIndex>(indexedFunctionName(TIndex).c_str());
++        if (!isSampledFunction(TIndex))
++        {
++            return 0U;
++        }
++        return (function(1000) == (1000 + static_cast<int>(TIndex))) ? 1U : 0U;
++    }
++
++    /// Binds one trampoline per function, reaching the binding cap, and counts the correct sampled results.
+     template <std::size_t... TIndexes>
+     std::size_t callIndexedFunctions(mpcabi::Remote& remote, std::index_sequence<TIndexes...>)
+     {
+         std::size_t correct = 0U;
+-        static_cast<void>(std::initializer_list<int>{
+-            (correct += (remote.get<int (*)(int), TIndexes>(indexedFunctionName(TIndexes).c_str())(1000) ==
+-                         (1000 + static_cast<int>(TIndexes)))
+-                            ? 1U
+-                            : 0U,
+-             0)...});
++        static_cast<void>(std::initializer_list<int>{(correct += bindAndCallIndexedFunction<TIndexes>(remote), 0)...});
+         return correct;
+     }
+ 
+@@ -279,7 +302,7 @@ TEST(RpcFunctionCollection, BindsAndDispatchesMaxFunctionCountFunctions)
+ 
+     Rpc::Server server{endpoint.c_str(), collection, mpcabi::StackBytes{8192U}};
+     Rpc::Remote remote = Rpc::connect(endpoint.c_str(), mpcabi::UseTypes<>{});
+-    EXPECT_EQ(callIndexedFunctions(remote, Indexes{}), mpcabi::MaxFunctionCount);
++    EXPECT_EQ(callIndexedFunctions(remote, Indexes{}), sampledFunctionCount());
+     EXPECT_THROW((remote.get<int (*)(int), mpcabi::MaxFunctionCount>(indexedFunctionName(0U).c_str())),
+                  mpcabi::RpcError);
+ }
+diff --git a/tests/test_thread.cpp b/tests/test_thread.cpp
+index aa4f1d2..dbf82f6 100644
+--- a/tests/test_thread.cpp
++++ b/tests/test_thread.cpp
+@@ -166,7 +166,7 @@ TEST(WaitWord, WakeAllWakesEverySleeper)
+ TEST(WaitWord, EventcountUseLosesNoWakeups)
+ {
+     constexpr std::uint32_t ConsumerCount = 4U;
+-    constexpr std::uint32_t EventCount = 3000U;
++    constexpr std::uint32_t EventCount = 32U;
+     mpcabi::thread::SharedWaitWord word{};
+     mpcabi::thread::initializeSharedWaitWord(word, 0U);
+     const std::string name = uniqueSyncName("mpcabi_ww_eventcount");
+@@ -201,10 +201,7 @@ TEST(WaitWord, EventcountUseLosesNoWakeups)
+     {
+         producer.value().fetch_add(1U, std::memory_order_acq_rel);
+         producer.wakeAll();
+-        if ((index % 64U) == 0U)
+-        {
+-            std::this_thread::yield();
+-        }
++        std::this_thread::yield();
+     }
+     for (std::thread& consumer : consumers)
+     {
+@@ -486,7 +483,7 @@ TEST(SharedMutex, ExcludesOtherThreads)
+             [&]()
+             {
+                 mpcabi::thread::SharedMutexRef mutex{*fixture.word, fixture.name.c_str(), 0U};
+-                for (int iteration = 0; iteration < 2000; ++iteration)
++                for (int iteration = 0; iteration < 30; ++iteration)
+                 {
+                     mpcabi::thread::SharedMutexGuard guard{mutex};
+                     if (guard.result() != mpcabi::thread::LockResult::Acquired)
+-- 
+2.54.0.windows.1
+

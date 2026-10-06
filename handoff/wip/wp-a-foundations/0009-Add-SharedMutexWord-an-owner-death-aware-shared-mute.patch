@@ -1,0 +1,891 @@
+From 6236bdff8f612cda35daabe6c90815e449abe110 Mon Sep 17 00:00:00 2001
+From: Plumerault <rdlab@unveil-instruments.com>
+Date: Tue, 6 Oct 2026 15:49:43 +0200
+Subject: [PATCH 09/15] Add SharedMutexWord, an owner-death-aware shared mutex
+
+SharedMutexRef::lock() is noexcept and [[nodiscard]] and returns
+LockResult{Acquired, OwnerDied, Poisoned}; markConsistent() keeps a mutex
+after recovery, poison() retires it, and unlocking after OwnerDied
+without markConsistent() retires it too. SharedMutexGuard keeps the
+result. initializeSharedMutexWord refuses an already initialized word.
+
+POSIX: robust, process-shared pthread mutex; PTHREAD_PRIO_INHERIT only
+with MPCABI_POSIX_PRIORITY_INHERITANCE=1 and falling back when refused;
+EOWNERDEAD maps to OwnerDied and ENOTRECOVERABLE to Poisoned. Windows: a
+named kernel mutex opened once per handle; WAIT_ABANDONED maps to
+OwnerDied and a flag in the shared word to Poisoned.
+
+Tests: exclusion, initialization checks, owner thread death with
+recovery, unrecovered unlock, poison, and an owner process killed while
+holding the mutex (recover and poison paths).
+
+---
+ CMakeLists.txt                         |   6 +-
+ include/mpcabi/thread.hpp              |   1 +
+ include/mpcabi/thread/shared_mutex.hpp | 135 ++++++++++++++++++++
+ src/thread/posix/shared_mutex.cpp      | 167 +++++++++++++++++++++++++
+ src/thread/shared_mutex_common.cpp     |  62 +++++++++
+ src/thread/windows/shared_mutex.cpp    | 133 ++++++++++++++++++++
+ tests/support/process.hpp              |   4 +
+ tests/support/process_posix.cpp        |   8 ++
+ tests/support/process_windows.cpp      |   9 ++
+ tests/support/sync_test_block.hpp      |   5 +
+ tests/sync_child.cpp                   |  19 ++-
+ tests/test_thread.cpp                  | 149 ++++++++++++++++++++++
+ 12 files changed, 694 insertions(+), 4 deletions(-)
+ create mode 100644 include/mpcabi/thread/shared_mutex.hpp
+ create mode 100644 src/thread/posix/shared_mutex.cpp
+ create mode 100644 src/thread/shared_mutex_common.cpp
+ create mode 100644 src/thread/windows/shared_mutex.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1df49f3..574dbee 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -53,7 +53,7 @@ endif()
+ set_target_properties(mpcabi_os PROPERTIES EXPORT_NAME os)
+ 
+ add_library(mpcabi_thread STATIC src/thread/context.cpp src/thread/legacy_shared_sync_common.cpp
+-                                 src/thread/wait_word_common.cpp)
++                                 src/thread/wait_word_common.cpp src/thread/shared_mutex_common.cpp)
+ add_library(mpcabi::thread ALIAS mpcabi_thread)
+ target_compile_features(mpcabi_thread PUBLIC cxx_std_17)
+ target_include_directories(
+@@ -65,11 +65,11 @@ target_include_directories(
+ target_link_libraries(mpcabi_thread PUBLIC mpcabi::os)
+ if(WIN32)
+     target_sources(mpcabi_thread PRIVATE src/thread/windows/local_mutex.cpp src/thread/windows/legacy_shared_sync.cpp
+-                                         src/thread/windows/wait_word.cpp)
++                                         src/thread/windows/wait_word.cpp src/thread/windows/shared_mutex.cpp)
+     target_compile_definitions(mpcabi_thread PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+ else()
+     target_sources(mpcabi_thread PRIVATE src/thread/posix/local_mutex.cpp src/thread/posix/legacy_shared_sync.cpp
+-                                         src/thread/posix/wait_word.cpp)
++                                         src/thread/posix/wait_word.cpp src/thread/posix/shared_mutex.cpp)
+     target_link_libraries(mpcabi_thread PUBLIC Threads::Threads)
+ endif()
+ set_target_properties(mpcabi_thread PROPERTIES EXPORT_NAME thread)
+diff --git a/include/mpcabi/thread.hpp b/include/mpcabi/thread.hpp
+index 95c7ddb..40f4c70 100644
+--- a/include/mpcabi/thread.hpp
++++ b/include/mpcabi/thread.hpp
+@@ -10,4 +10,5 @@
+ #include <mpcabi/thread/error.hpp>
+ #include <mpcabi/thread/event.hpp>
+ #include <mpcabi/thread/local_mutex.hpp>
++#include <mpcabi/thread/shared_mutex.hpp>
+ #include <mpcabi/thread/wait_word.hpp>
+diff --git a/include/mpcabi/thread/shared_mutex.hpp b/include/mpcabi/thread/shared_mutex.hpp
+new file mode 100644
+index 0000000..d5c5a42
+--- /dev/null
++++ b/include/mpcabi/thread/shared_mutex.hpp
+@@ -0,0 +1,135 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++/// \file
++/// Mutex in shared memory that reports the death of its owner.
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <mpcabi/config.hpp>
++#include <mpcabi/os/name.hpp>
++
++namespace mpcabi::thread
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    /// Outcome of SharedMutexRef::lock().
++    enum class LockResult : std::uint32_t
++    {
++        /// The caller holds the mutex.
++        Acquired,
++
++        /// The caller holds the mutex, but the previous owner died while holding it, so the data it protects may be
++        /// half-updated. The caller checks that data, then calls markConsistent() to keep using the mutex or
++        /// poison() to retire it. Unlocking without either retires it as well.
++        OwnerDied,
++
++        /// The mutex was retired. The caller does not hold it, and every later lock() returns Poisoned.
++        Poisoned
++    };
++
++    /// Process-shared mutex word. Not recursive.
++    ///
++    /// POSIX: a robust, process-shared pthread mutex stored in `native`; it uses PTHREAD_PRIO_INHERIT only when
++    /// mpcabi is configured with MPCABI_POSIX_PRIORITY_INHERITANCE=1 and the platform accepts it (minimum glibc 2.26
++    /// for robust mutexes). Windows: a named kernel mutex derived from the object name and role; `native` is unused.
++    struct SharedMutexWord final
++    {
++        /// Initialization marker.
++        std::atomic<std::uint32_t> state;
++
++        /// Non-zero once the mutex is retired.
++        std::atomic<std::uint32_t> poisoned;
++
++        /// POSIX pthread_mutex_t storage.
++        alignas(8) std::array<std::byte, 64U> native;
++    };
++
++    static_assert(std::atomic<std::uint32_t>::is_always_lock_free, "shared mutex words need lock-free atomics");
++
++    /// Initializes `word` for its first use. Call once, from the process that creates the containing object, before
++    /// the object is published. Throws SharedSyncError when the word is already initialized (a published mutex is
++    /// never initialized again) or the platform refuses the mutex.
++    void initializeSharedMutexWord(SharedMutexWord& word);
++
++    /// Process-local handle on an initialized SharedMutexWord. Thread-safe; owner-death recovery state belongs to
++    /// the thread holding the mutex.
++    class SharedMutexRef final
++    {
++      public:
++        /// `objectName` and `role` name the Windows kernel mutex, the same way SharedWaitWordRef names its events;
++        /// every process passes the same pair. POSIX ignores them. A null `objectName` limits the mutex to this
++        /// process. Throws SharedSyncError when `word` is not initialized and os::Error when the kernel mutex
++        /// cannot be created or opened.
++        SharedMutexRef(SharedMutexWord& word, const char* objectName, std::uint32_t role,
++                       const os::ObjectAccess& access = {});
++
++        ~SharedMutexRef() noexcept;
++
++        SharedMutexRef(const SharedMutexRef&) = delete;
++        SharedMutexRef& operator=(const SharedMutexRef&) = delete;
++        SharedMutexRef(SharedMutexRef&&) = delete;
++        SharedMutexRef& operator=(SharedMutexRef&&) = delete;
++
++        /// Blocks until the mutex is acquired or found retired.
++        [[nodiscard]] LockResult lock() noexcept;
++
++        /// Releases the mutex. After OwnerDied without markConsistent(), retires it first.
++        void unlock() noexcept;
++
++        /// After OwnerDied: the protected data was checked, keep using the mutex. The caller still holds it.
++        void markConsistent() noexcept;
++
++        /// Retires the mutex and releases it. The caller must hold it.
++        void poison() noexcept;
++
++        /// True once the mutex is retired.
++        bool poisoned() const noexcept;
++
++      private:
++        SharedMutexWord* word_;
++
++        /// Windows kernel mutex handle.
++        void* handle_;
++
++        /// Set by an OwnerDied lock until markConsistent(), poison() or unlock(); only the holder touches it.
++        bool inconsistent_;
++    };
++
++    /// Scoped lock that keeps the lock result. Releases the mutex on destruction when it still holds it.
++    class SharedMutexGuard final
++    {
++      public:
++        explicit SharedMutexGuard(SharedMutexRef& mutex) noexcept;
++
++        ~SharedMutexGuard() noexcept;
++
++        SharedMutexGuard(const SharedMutexGuard&) = delete;
++        SharedMutexGuard& operator=(const SharedMutexGuard&) = delete;
++
++        LockResult result() const noexcept;
++
++        /// False after Poisoned, poison() or unlock().
++        bool ownsLock() const noexcept;
++
++        /// See SharedMutexRef::markConsistent().
++        void markConsistent() noexcept;
++
++        /// Retires and releases the mutex.
++        void poison() noexcept;
++
++        /// Releases the mutex early.
++        void unlock() noexcept;
++
++      private:
++        SharedMutexRef* mutex_;
++        LockResult result_;
++        bool owns_;
++    };
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::thread
+diff --git a/src/thread/posix/shared_mutex.cpp b/src/thread/posix/shared_mutex.cpp
+new file mode 100644
+index 0000000..1d3f913
+--- /dev/null
++++ b/src/thread/posix/shared_mutex.cpp
+@@ -0,0 +1,167 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++#include <cerrno>
++#include <exception>
++#include <mpcabi/thread/error.hpp>
++#include <mpcabi/thread/shared_mutex.hpp>
++#include <pthread.h>
++
++namespace mpcabi::thread
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    namespace
++    {
++        constexpr std::uint32_t WordUninitialized = 0U;
++        constexpr std::uint32_t WordReady = 1U;
++        constexpr std::uint32_t WordInitializing = 2U;
++
++        static_assert(sizeof(pthread_mutex_t) <= sizeof(SharedMutexWord::native),
++                      "SharedMutexWord::native is too small for pthread_mutex_t");
++        static_assert(alignof(pthread_mutex_t) <= alignof(SharedMutexWord),
++                      "SharedMutexWord::native is under-aligned for pthread_mutex_t");
++
++        pthread_mutex_t* nativeMutex(SharedMutexWord& word) noexcept
++        {
++            return reinterpret_cast<pthread_mutex_t*>(word.native.data());
++        }
++
++        /// Initializes a robust, process-shared mutex; returns the pthread error code.
++        int initializeNative(SharedMutexWord& word) noexcept
++        {
++            pthread_mutexattr_t attributes{};
++            int result = ::pthread_mutexattr_init(&attributes);
++            if (result != 0)
++            {
++                return result;
++            }
++            result = ::pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
++            if (result == 0)
++            {
++                result = ::pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
++            }
++#if MPCABI_POSIX_PRIORITY_INHERITANCE
++            // Priority inheritance is best effort: a platform that refuses it gets a plain robust mutex.
++            const bool inherit =
++                (result == 0) && (::pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT) == 0);
++#else
++            const bool inherit = false;
++#endif
++            if (result == 0)
++            {
++                result = ::pthread_mutex_init(nativeMutex(word), &attributes);
++                if ((result != 0) && inherit && (::pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_NONE) == 0))
++                {
++                    result = ::pthread_mutex_init(nativeMutex(word), &attributes);
++                }
++            }
++            static_cast<void>(::pthread_mutexattr_destroy(&attributes));
++            return result;
++        }
++    } // namespace
++
++    void initializeSharedMutexWord(SharedMutexWord& word)
++    {
++        std::uint32_t expected = WordUninitialized;
++        if (!word.state.compare_exchange_strong(expected, WordInitializing, std::memory_order_acq_rel,
++                                                std::memory_order_acquire))
++        {
++            throw SharedSyncError{"shared mutex word is already initialized"};
++        }
++        word.poisoned.store(0U, std::memory_order_relaxed);
++        if (initializeNative(word) != 0)
++        {
++            word.state.store(WordUninitialized, std::memory_order_release);
++            throw SharedSyncError{"pthread_mutex_init for a robust process-shared mutex failed"};
++        }
++        word.state.store(WordReady, std::memory_order_release);
++    }
++
++    SharedMutexRef::SharedMutexRef(SharedMutexWord& word, const char* const objectName, const std::uint32_t role,
++                                   const os::ObjectAccess& access)
++        : word_{&word}, handle_{nullptr}, inconsistent_{false}
++    {
++        static_cast<void>(objectName);
++        static_cast<void>(role);
++        static_cast<void>(access);
++        if (word.state.load(std::memory_order_acquire) != WordReady)
++        {
++            throw SharedSyncError{"shared mutex word is not initialized"};
++        }
++    }
++
++    SharedMutexRef::~SharedMutexRef() noexcept = default;
++
++    LockResult SharedMutexRef::lock() noexcept
++    {
++        if (poisoned())
++        {
++            return LockResult::Poisoned;
++        }
++        const int result = ::pthread_mutex_lock(nativeMutex(*word_));
++        if (result == 0)
++        {
++            if (poisoned())
++            {
++                static_cast<void>(::pthread_mutex_unlock(nativeMutex(*word_)));
++                return LockResult::Poisoned;
++            }
++            return LockResult::Acquired;
++        }
++        if (result == EOWNERDEAD)
++        {
++            if (poisoned())
++            {
++                // Unlocking without pthread_mutex_consistent leaves the mutex unrecoverable for good.
++                static_cast<void>(::pthread_mutex_unlock(nativeMutex(*word_)));
++                return LockResult::Poisoned;
++            }
++            inconsistent_ = true;
++            return LockResult::OwnerDied;
++        }
++        if (result == ENOTRECOVERABLE)
++        {
++            word_->poisoned.store(1U, std::memory_order_release);
++            return LockResult::Poisoned;
++        }
++        std::terminate();
++    }
++
++    void SharedMutexRef::unlock() noexcept
++    {
++        if (inconsistent_)
++        {
++            inconsistent_ = false;
++            word_->poisoned.store(1U, std::memory_order_release);
++        }
++        if (::pthread_mutex_unlock(nativeMutex(*word_)) != 0)
++        {
++            std::terminate();
++        }
++    }
++
++    void SharedMutexRef::markConsistent() noexcept
++    {
++        if (inconsistent_)
++        {
++            if (::pthread_mutex_consistent(nativeMutex(*word_)) != 0)
++            {
++                std::terminate();
++            }
++            inconsistent_ = false;
++        }
++    }
++
++    void SharedMutexRef::poison() noexcept
++    {
++        inconsistent_ = false;
++        word_->poisoned.store(1U, std::memory_order_release);
++        if (::pthread_mutex_unlock(nativeMutex(*word_)) != 0)
++        {
++            std::terminate();
++        }
++    }
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::thread
+diff --git a/src/thread/shared_mutex_common.cpp b/src/thread/shared_mutex_common.cpp
+new file mode 100644
+index 0000000..ef9b480
+--- /dev/null
++++ b/src/thread/shared_mutex_common.cpp
+@@ -0,0 +1,62 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++#include <mpcabi/thread/shared_mutex.hpp>
++
++namespace mpcabi::thread
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    bool SharedMutexRef::poisoned() const noexcept
++    {
++        return word_->poisoned.load(std::memory_order_acquire) != 0U;
++    }
++
++    SharedMutexGuard::SharedMutexGuard(SharedMutexRef& mutex) noexcept
++        : mutex_{&mutex}, result_{mutex.lock()}, owns_{result_ != LockResult::Poisoned}
++    {
++    }
++
++    SharedMutexGuard::~SharedMutexGuard() noexcept
++    {
++        unlock();
++    }
++
++    LockResult SharedMutexGuard::result() const noexcept
++    {
++        return result_;
++    }
++
++    bool SharedMutexGuard::ownsLock() const noexcept
++    {
++        return owns_;
++    }
++
++    void SharedMutexGuard::markConsistent() noexcept
++    {
++        if (owns_)
++        {
++            mutex_->markConsistent();
++        }
++    }
++
++    void SharedMutexGuard::poison() noexcept
++    {
++        if (owns_)
++        {
++            owns_ = false;
++            mutex_->poison();
++        }
++    }
++
++    void SharedMutexGuard::unlock() noexcept
++    {
++        if (owns_)
++        {
++            owns_ = false;
++            mutex_->unlock();
++        }
++    }
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::thread
+diff --git a/src/thread/windows/shared_mutex.cpp b/src/thread/windows/shared_mutex.cpp
+new file mode 100644
+index 0000000..46ae3c5
+--- /dev/null
++++ b/src/thread/windows/shared_mutex.cpp
+@@ -0,0 +1,133 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++#include "../../os/windows/kernel_object.hpp"
++
++#include <cstdint>
++#include <exception>
++#include <mpcabi/os/error.hpp>
++#include <mpcabi/thread/error.hpp>
++#include <mpcabi/thread/shared_mutex.hpp>
++#include <string>
++#include <windows.h>
++
++namespace mpcabi::thread
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    namespace
++    {
++        constexpr std::uint32_t WordUninitialized = 0U;
++        constexpr std::uint32_t WordReady = 1U;
++        constexpr std::uint32_t WordInitializing = 2U;
++
++        HANDLE asHandle(void* const handle) noexcept
++        {
++            return static_cast<HANDLE>(handle);
++        }
++
++        /// Name of the kernel mutex; a process-local mutex is named after the process and the word address.
++        std::string kernelMutexName(const SharedMutexWord& word, const char* const objectName, const std::uint32_t role,
++                                    const os::ObjectAccess& access)
++        {
++            if (objectName != nullptr)
++            {
++                return os::native::derivedObjectName(access.objectNamespace, objectName, "mx", role);
++            }
++            return "Local\\mpcabi.mx." + std::to_string(::GetCurrentProcessId()) + "." +
++                   std::to_string(reinterpret_cast<std::uintptr_t>(&word));
++        }
++    } // namespace
++
++    void initializeSharedMutexWord(SharedMutexWord& word)
++    {
++        std::uint32_t expected = WordUninitialized;
++        if (!word.state.compare_exchange_strong(expected, WordInitializing, std::memory_order_acq_rel,
++                                                std::memory_order_acquire))
++        {
++            throw SharedSyncError{"shared mutex word is already initialized"};
++        }
++        word.poisoned.store(0U, std::memory_order_relaxed);
++        word.state.store(WordReady, std::memory_order_release);
++    }
++
++    SharedMutexRef::SharedMutexRef(SharedMutexWord& word, const char* const objectName, const std::uint32_t role,
++                                   const os::ObjectAccess& access)
++        : word_{&word}, handle_{nullptr}, inconsistent_{false}
++    {
++        if (word.state.load(std::memory_order_acquire) != WordReady)
++        {
++            throw SharedSyncError{"shared mutex word is not initialized"};
++        }
++        const std::string name = kernelMutexName(word, objectName, role, access);
++        os::native::SecurityAttributes security{access.windowsSecurityDescriptor};
++        HANDLE const mutex = ::CreateMutexA(security.get(), FALSE, name.c_str());
++        if (mutex == nullptr)
++        {
++            os::throwSystemError("CreateMutexA shared mutex");
++        }
++        handle_ = static_cast<void*>(mutex);
++    }
++
++    SharedMutexRef::~SharedMutexRef() noexcept
++    {
++        if (handle_ != nullptr)
++        {
++            static_cast<void>(::CloseHandle(asHandle(handle_)));
++        }
++    }
++
++    LockResult SharedMutexRef::lock() noexcept
++    {
++        if (poisoned())
++        {
++            return LockResult::Poisoned;
++        }
++        const DWORD result = ::WaitForSingleObject(asHandle(handle_), INFINITE);
++        if ((result != WAIT_OBJECT_0) && (result != WAIT_ABANDONED))
++        {
++            std::terminate();
++        }
++        if (poisoned())
++        {
++            static_cast<void>(::ReleaseMutex(asHandle(handle_)));
++            return LockResult::Poisoned;
++        }
++        if (result == WAIT_ABANDONED)
++        {
++            inconsistent_ = true;
++            return LockResult::OwnerDied;
++        }
++        return LockResult::Acquired;
++    }
++
++    void SharedMutexRef::unlock() noexcept
++    {
++        if (inconsistent_)
++        {
++            inconsistent_ = false;
++            word_->poisoned.store(1U, std::memory_order_release);
++        }
++        if (::ReleaseMutex(asHandle(handle_)) == FALSE)
++        {
++            std::terminate();
++        }
++    }
++
++    void SharedMutexRef::markConsistent() noexcept
++    {
++        inconsistent_ = false;
++    }
++
++    void SharedMutexRef::poison() noexcept
++    {
++        inconsistent_ = false;
++        word_->poisoned.store(1U, std::memory_order_release);
++        if (::ReleaseMutex(asHandle(handle_)) == FALSE)
++        {
++            std::terminate();
++        }
++    }
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::thread
+diff --git a/tests/support/process.hpp b/tests/support/process.hpp
+index c9c40d8..20d5a83 100644
+--- a/tests/support/process.hpp
++++ b/tests/support/process.hpp
+@@ -48,6 +48,10 @@ namespace mpcabi::test
+         /// Requests process termination.
+         void terminate() noexcept;
+ 
++        /// Kills the process at once (SIGKILL, TerminateProcess) without waiting for it or reaping it, so a dead
++        /// child stays a zombie until waitForExit().
++        void kill() noexcept;
++
+       private:
+         /// Releases native state without terminating.
+         void release() noexcept;
+diff --git a/tests/support/process_posix.cpp b/tests/support/process_posix.cpp
+index 4de2614..601a654 100644
+--- a/tests/support/process_posix.cpp
++++ b/tests/support/process_posix.cpp
+@@ -154,6 +154,14 @@ namespace mpcabi::test
+         }
+     }
+ 
++    void ChildProcess::kill() noexcept
++    {
++        if ((!completed_) && (nativeHandle_ != 0U))
++        {
++            static_cast<void>(::kill(static_cast<pid_t>(nativeHandle_), SIGKILL));
++        }
++    }
++
+     void ChildProcess::release() noexcept
+     {
+         nativeHandle_ = 0U;
+diff --git a/tests/support/process_windows.cpp b/tests/support/process_windows.cpp
+index 54f7bfe..cf8f8ad 100644
+--- a/tests/support/process_windows.cpp
++++ b/tests/support/process_windows.cpp
+@@ -151,6 +151,15 @@ namespace mpcabi::test
+         }
+     }
+ 
++    void ChildProcess::kill() noexcept
++    {
++        if ((!completed_) && (nativeHandle_ != 0U))
++        {
++            static_cast<void>(
++                ::TerminateProcess(reinterpret_cast<HANDLE>(nativeHandle_), static_cast<UINT>(EXIT_FAILURE)));
++        }
++    }
++
+     void ChildProcess::release() noexcept
+     {
+         if (nativeHandle_ != 0U)
+diff --git a/tests/support/sync_test_block.hpp b/tests/support/sync_test_block.hpp
+index d693e08..d391405 100644
+--- a/tests/support/sync_test_block.hpp
++++ b/tests/support/sync_test_block.hpp
+@@ -9,6 +9,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <mpcabi/os/shared_memory.hpp>
++#include <mpcabi/thread/shared_mutex.hpp>
+ #include <mpcabi/thread/wait_word.hpp>
+ #include <new>
+ #include <string>
+@@ -26,11 +27,15 @@ namespace mpcabi::test
+ 
+         /// Child to parent: finished.
+         mpcabi::thread::SharedWaitWord done;
++
++        /// Mutex a child locks before it gets killed.
++        mpcabi::thread::SharedMutexWord mutex;
+     };
+ 
+     constexpr std::uint32_t ReadyRole = 0U;
+     constexpr std::uint32_t GoRole = 1U;
+     constexpr std::uint32_t DoneRole = 2U;
++    constexpr std::uint32_t MutexRole = 3U;
+ 
+     /// Size of the shared object holding a SyncTestBlock; larger than a page so Windows reports it exactly.
+     constexpr std::size_t SyncTestBlockBytes = 65536U;
+diff --git a/tests/sync_child.cpp b/tests/sync_child.cpp
+index 4560706..5b96bc6 100644
+--- a/tests/sync_child.cpp
++++ b/tests/sync_child.cpp
+@@ -11,6 +11,7 @@
+ #include <cstring>
+ #include <exception>
+ #include <mpcabi/os/shared_memory.hpp>
++#include <mpcabi/thread/shared_mutex.hpp>
+ #include <mpcabi/thread/wait_word.hpp>
+ #include <string>
+ #include <thread>
+@@ -57,6 +58,19 @@ namespace
+         }
+     }
+ 
++    /// Locks the block mutex, reports readiness and waits to be killed while holding it.
++    int holdMutex(const char* const blockName)
++    {
++        Block block{blockName};
++        mpcabi::thread::SharedMutexRef mutex{block.block->mutex, blockName, mpcabi::test::MutexRole};
++        if (mutex.lock() == mpcabi::thread::LockResult::Poisoned)
++        {
++            return 3;
++        }
++        mpcabi::test::publish(block.ready, 1U);
++        sleepUntilKilled();
++    }
++
+     int run(const int argc, char** const argv)
+     {
+         if (argc < 3)
+@@ -69,7 +83,10 @@ namespace
+         {
+             return wakeRoundTrip(blockName);
+         }
+-        static_cast<void>(&sleepUntilKilled);
++        if (command == "hold-mutex")
++        {
++            return holdMutex(blockName);
++        }
+         return 2;
+     }
+ } // namespace
+diff --git a/tests/test_thread.cpp b/tests/test_thread.cpp
+index cf2a453..8f9df91 100644
+--- a/tests/test_thread.cpp
++++ b/tests/test_thread.cpp
+@@ -42,6 +42,7 @@ namespace
+             mpcabi::thread::initializeSharedWaitWord(block->ready, 0U);
+             mpcabi::thread::initializeSharedWaitWord(block->go, 0U);
+             mpcabi::thread::initializeSharedWaitWord(block->done, 0U);
++            mpcabi::thread::initializeSharedMutexWord(block->mutex);
+             return block;
+         }
+ 
+@@ -442,3 +443,151 @@ TEST(Thread, LegacySharedSyncNamesThatDoNotFitAreRejected)
+     mpcabi::thread::legacy::SharedPriorityMutexGuard guard{mutex};
+ }
+ #endif
++
++namespace
++{
++    /// A SharedMutexWord on the heap, standing in for shared memory.
++    struct MutexFixture final
++    {
++        explicit MutexFixture(const char* const prefix)
++            : name{uniqueSyncName(prefix)}, word{std::make_unique<mpcabi::thread::SharedMutexWord>()}
++        {
++            mpcabi::thread::initializeSharedMutexWord(*word);
++        }
++
++        std::string name;
++        std::unique_ptr<mpcabi::thread::SharedMutexWord> word;
++    };
++} // namespace
++
++TEST(SharedMutex, ExcludesOtherThreads)
++{
++    MutexFixture fixture{"mpcabi_mx_exclusion"};
++    std::atomic<int> inside{0};
++    std::atomic<int> overlaps{0};
++    std::vector<std::thread> threads{};
++    for (int index = 0; index < 4; ++index)
++    {
++        threads.emplace_back(
++            [&]()
++            {
++                mpcabi::thread::SharedMutexRef mutex{*fixture.word, fixture.name.c_str(), 0U};
++                for (int iteration = 0; iteration < 2000; ++iteration)
++                {
++                    mpcabi::thread::SharedMutexGuard guard{mutex};
++                    if (guard.result() != mpcabi::thread::LockResult::Acquired)
++                    {
++                        overlaps.fetch_add(1000, std::memory_order_acq_rel);
++                        continue;
++                    }
++                    if (inside.fetch_add(1, std::memory_order_acq_rel) != 0)
++                    {
++                        overlaps.fetch_add(1, std::memory_order_acq_rel);
++                    }
++                    inside.fetch_sub(1, std::memory_order_acq_rel);
++                }
++            });
++    }
++    for (std::thread& thread : threads)
++    {
++        thread.join();
++    }
++    EXPECT_EQ(overlaps.load(std::memory_order_acquire), 0);
++}
++
++TEST(SharedMutex, RejectsReinitializationAndUninitializedWords)
++{
++    MutexFixture fixture{"mpcabi_mx_init"};
++    EXPECT_THROW(mpcabi::thread::initializeSharedMutexWord(*fixture.word), mpcabi::thread::SharedSyncError);
++    auto blank = std::make_unique<mpcabi::thread::SharedMutexWord>();
++    EXPECT_THROW((mpcabi::thread::SharedMutexRef{*blank, "mpcabi_mx_blank", 0U}), mpcabi::thread::SharedSyncError);
++}
++
++TEST(SharedMutex, ReportsTheDeathOfAnOwnerThreadAndRecovers)
++{
++    MutexFixture fixture{"mpcabi_mx_thread_death"};
++    mpcabi::thread::SharedMutexRef mutex{*fixture.word, fixture.name.c_str(), 0U};
++    std::thread owner{[&]()
++                      {
++                          mpcabi::thread::SharedMutexRef own{*fixture.word, fixture.name.c_str(), 0U};
++                          static_cast<void>(own.lock());
++                      }};
++    owner.join();
++    {
++        mpcabi::thread::SharedMutexGuard guard{mutex};
++        EXPECT_TRUE(guard.result() == mpcabi::thread::LockResult::OwnerDied);
++        EXPECT_TRUE(guard.ownsLock());
++        guard.markConsistent();
++    }
++    {
++        mpcabi::thread::SharedMutexGuard guard{mutex};
++        EXPECT_TRUE(guard.result() == mpcabi::thread::LockResult::Acquired);
++    }
++    EXPECT_FALSE(mutex.poisoned());
++}
++
++TEST(SharedMutex, UnlockWithoutRecoveryRetiresTheMutex)
++{
++    MutexFixture fixture{"mpcabi_mx_unrecovered"};
++    mpcabi::thread::SharedMutexRef mutex{*fixture.word, fixture.name.c_str(), 0U};
++    std::thread owner{[&]()
++                      {
++                          mpcabi::thread::SharedMutexRef own{*fixture.word, fixture.name.c_str(), 0U};
++                          static_cast<void>(own.lock());
++                      }};
++    owner.join();
++    EXPECT_TRUE(mutex.lock() == mpcabi::thread::LockResult::OwnerDied);
++    mutex.unlock();
++    EXPECT_TRUE(mutex.poisoned());
++    EXPECT_TRUE(mutex.lock() == mpcabi::thread::LockResult::Poisoned);
++    mpcabi::thread::SharedMutexGuard guard{mutex};
++    EXPECT_TRUE(guard.result() == mpcabi::thread::LockResult::Poisoned);
++    EXPECT_FALSE(guard.ownsLock());
++}
++
++TEST(SharedMutex, PoisonRetiresTheMutexForEveryHandle)
++{
++    MutexFixture fixture{"mpcabi_mx_poison"};
++    mpcabi::thread::SharedMutexRef first{*fixture.word, fixture.name.c_str(), 0U};
++    mpcabi::thread::SharedMutexRef second{*fixture.word, fixture.name.c_str(), 0U};
++    {
++        mpcabi::thread::SharedMutexGuard guard{first};
++        EXPECT_TRUE(guard.result() == mpcabi::thread::LockResult::Acquired);
++        guard.poison();
++        EXPECT_FALSE(guard.ownsLock());
++    }
++    for (int attempt = 0; attempt < 3; ++attempt)
++    {
++        EXPECT_TRUE(first.lock() == mpcabi::thread::LockResult::Poisoned);
++        EXPECT_TRUE(second.lock() == mpcabi::thread::LockResult::Poisoned);
++    }
++}
++
++TEST(SharedMutex, ReportsTheDeathOfAKilledOwnerProcess)
++{
++    for (const bool recover : {true, false})
++    {
++        OwnedSyncBlock shared{uniqueSyncName("mpcabi_mx_process")};
++        mpcabi::thread::SharedMutexRef mutex{shared.block->mutex, shared.name.c_str(), mpcabi::test::MutexRole};
++        mpcabi::test::ChildProcess child{MPCABI_TEST_SYNC_CHILD, {"hold-mutex", shared.name}};
++        EXPECT_EQ(mpcabi::test::waitForChange(shared.ready, 0U, std::chrono::seconds{20}), 1U);
++        child.kill();
++        EXPECT_TRUE(child.waitForExit(std::chrono::seconds{20}).exited);
++
++        mpcabi::thread::SharedMutexGuard guard{mutex};
++        EXPECT_TRUE(guard.result() == mpcabi::thread::LockResult::OwnerDied);
++        if (recover)
++        {
++            guard.markConsistent();
++            guard.unlock();
++            EXPECT_TRUE(mutex.lock() == mpcabi::thread::LockResult::Acquired);
++            mutex.unlock();
++        }
++        else
++        {
++            guard.poison();
++            EXPECT_TRUE(mutex.lock() == mpcabi::thread::LockResult::Poisoned);
++            EXPECT_TRUE(mutex.lock() == mpcabi::thread::LockResult::Poisoned);
++        }
++    }
++}
+-- 
+2.54.0.windows.1
+

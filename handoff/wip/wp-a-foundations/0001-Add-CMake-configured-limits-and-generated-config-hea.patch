@@ -1,0 +1,351 @@
+From 7a1d31e83835f224386b7dad8e82309256969f11 Mon Sep 17 00:00:00 2001
+From: Plumerault <rdlab@unveil-instruments.com>
+Date: Tue, 6 Oct 2026 14:42:54 +0200
+Subject: [PATCH 01/15] Add CMake-configured limits and generated config header
+
+Every compile-time limit of section 10 is a validated CMake cache variable.
+configure_file writes <mpcabi/config_values.hpp> with MPCABI_CONFIGURED_<X>
+and an inline namespace token derived from the layout-relevant values.
+<mpcabi/config.hpp> rejects conflicting consumer definitions with #error,
+static_asserts the ranges and emits #pragma detect_mismatch on MSVC.
+
+---
+ CMakeLists.txt             |   8 ++
+ cmake/Config.cmake         |  61 +++++++++++++
+ cmake/config_values.hpp.in |  24 ++++++
+ include/mpcabi/config.hpp  | 170 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 263 insertions(+)
+ create mode 100644 cmake/Config.cmake
+ create mode 100644 cmake/config_values.hpp.in
+ create mode 100644 include/mpcabi/config.hpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5af1587..086f165 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,6 +19,7 @@ option(MPCABI_ENABLE_COVERAGE "Build with compiler coverage instrumentation" OFF
+ 
+ include(GNUInstallDirs)
+ include(CMakePackageConfigHelpers)
++include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Config.cmake)
+ 
+ find_package(Threads REQUIRED)
+ 
+@@ -31,6 +32,7 @@ target_include_directories(
+     mpcabi_os
+     PUBLIC
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
++        $<BUILD_INTERFACE:${MPCABI_GENERATED_INCLUDE_DIR}>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+ target_sources(mpcabi_os PRIVATE src/os/error.cpp src/os/shared_memory_common.cpp src/os/virtual_memory_common.cpp)
+ if(WIN32)
+@@ -56,6 +58,7 @@ target_include_directories(
+     mpcabi_thread
+     PUBLIC
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
++        $<BUILD_INTERFACE:${MPCABI_GENERATED_INCLUDE_DIR}>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+ target_link_libraries(mpcabi_thread PUBLIC mpcabi::os)
+ if(WIN32)
+@@ -74,6 +77,7 @@ target_include_directories(
+     mpcabi_rpc
+     INTERFACE
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
++        $<BUILD_INTERFACE:${MPCABI_GENERATED_INCLUDE_DIR}>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+ target_link_libraries(mpcabi_rpc INTERFACE mpcabi::thread)
+ set_target_properties(mpcabi_rpc PROPERTIES EXPORT_NAME rpc)
+@@ -129,6 +133,7 @@ target_include_directories(
+     mpcabi_heap
+     PUBLIC
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
++        $<BUILD_INTERFACE:${MPCABI_GENERATED_INCLUDE_DIR}>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+ target_link_libraries(mpcabi_heap PUBLIC mpcabi::rpc)
+ if(WIN32)
+@@ -236,6 +241,9 @@ if(MPCABI_INSTALL)
+         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+     install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
++    install(
++        FILES ${MPCABI_GENERATED_INCLUDE_DIR}/mpcabi/config_values.hpp
++        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mpcabi)
+     install(
+         FILES LICENSE README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md
+         DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/mpcabi)
+diff --git a/cmake/Config.cmake b/cmake/Config.cmake
+new file mode 100644
+index 0000000..eb9babe
+--- /dev/null
++++ b/cmake/Config.cmake
+@@ -0,0 +1,61 @@
++# Compile-time limits of one mpcabi build.
++#
++# Every option is a cache variable validated here. The values are written to
++# ${PROJECT_BINARY_DIR}/include/mpcabi/config_values.hpp, which <mpcabi/config.hpp> includes. Consumers never pass
++# these values as compile definitions; a conflicting definition stops the build with #error.
++
++# Declares one integer option and validates its value against an inclusive range.
++function(mpcabi_integer_option name default minimum maximum description)
++    set(${name} "${default}" CACHE STRING "${description} (${minimum}..${maximum})")
++    set(value "${${name}}")
++    if(NOT value MATCHES "^(0|[1-9][0-9]*)$")
++        message(FATAL_ERROR "${name} must be a decimal integer in ${minimum}..${maximum}, got '${value}'")
++    endif()
++    string(LENGTH "${value}" length)
++    if(length GREATER 10 OR value LESS minimum OR value GREATER maximum)
++        message(FATAL_ERROR "${name} must be in ${minimum}..${maximum}, got ${value}")
++    endif()
++endfunction()
++
++mpcabi_integer_option(MPCABI_MAX_FUNCTION_COUNT 256 1 65535 "Functions per FunctionCollection")
++mpcabi_integer_option(MPCABI_MAX_CALLBACK_TYPE_COUNT 64 1 4096 "Callback types per registry")
++mpcabi_integer_option(MPCABI_MAX_CALLBACK_SLOT_COUNT 64 1 4096 "Callback stub slots per callback type")
++mpcabi_integer_option(MPCABI_MAX_CALLBACK_OBJECT_COUNT 256 1 65535 "Exported callback objects per connection")
++mpcabi_integer_option(MPCABI_MAX_FRAME_DEPTH 64 2 1024 "Nested call depth")
++mpcabi_integer_option(MPCABI_MAX_FUNCTION_NAME_BYTES 128 32 1024 "Function name bytes including the terminator")
++mpcabi_integer_option(MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES 512 32 4096
++                      "Callback type name bytes including the terminator")
++mpcabi_integer_option(MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT 8 0 64 "Pointer copies attached to one callback call")
++mpcabi_integer_option(MPCABI_MAX_OBJECT_NAME_BYTES 128 32 200 "Object name bytes including the terminator")
++mpcabi_integer_option(MPCABI_MAX_HEAP_SEGMENT_COUNT 256 1 65535 "Segments per shared heap")
++mpcabi_integer_option(MPCABI_MAX_FAULT_MAPPED_HEAPS 64 1 1024 "Fault-mapped heaps per process")
++mpcabi_integer_option(MPCABI_MAX_STACK_BYTES 16777216 4096 1073741824 "Upper bound for a negotiated stack size")
++mpcabi_integer_option(MPCABI_POSIX_PRIORITY_INHERITANCE 0 0 1 "Use PTHREAD_PRIO_INHERIT for mpcabi mutexes")
++
++# Values that change a declaration, a struct layout or a wire layout. They select the inline namespace, so objects
++# compiled against different values fail to link together.
++set(MPCABI_LAYOUT_OPTIONS
++    MPCABI_MAX_FUNCTION_COUNT
++    MPCABI_MAX_CALLBACK_TYPE_COUNT
++    MPCABI_MAX_CALLBACK_SLOT_COUNT
++    MPCABI_MAX_CALLBACK_OBJECT_COUNT
++    MPCABI_MAX_FRAME_DEPTH
++    MPCABI_MAX_FUNCTION_NAME_BYTES
++    MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES
++    MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT
++    MPCABI_MAX_OBJECT_NAME_BYTES
++    MPCABI_MAX_HEAP_SEGMENT_COUNT
++    MPCABI_MAX_FAULT_MAPPED_HEAPS
++    MPCABI_MAX_STACK_BYTES)
++
++set(MPCABI_LAYOUT_FINGERPRINT_INPUT "")
++foreach(option IN LISTS MPCABI_LAYOUT_OPTIONS)
++    string(APPEND MPCABI_LAYOUT_FINGERPRINT_INPUT "${option}=${${option}};")
++endforeach()
++string(SHA256 MPCABI_LAYOUT_FINGERPRINT_HASH "${MPCABI_LAYOUT_FINGERPRINT_INPUT}")
++string(SUBSTRING "${MPCABI_LAYOUT_FINGERPRINT_HASH}" 0 12 MPCABI_LAYOUT_FINGERPRINT_SHORT)
++set(MPCABI_CONFIG_NAMESPACE "cfg_${MPCABI_LAYOUT_FINGERPRINT_SHORT}")
++
++set(MPCABI_GENERATED_INCLUDE_DIR "${PROJECT_BINARY_DIR}/include")
++configure_file("${PROJECT_SOURCE_DIR}/cmake/config_values.hpp.in"
++               "${MPCABI_GENERATED_INCLUDE_DIR}/mpcabi/config_values.hpp" @ONLY)
+diff --git a/cmake/config_values.hpp.in b/cmake/config_values.hpp.in
+new file mode 100644
+index 0000000..073c53d
+--- /dev/null
++++ b/cmake/config_values.hpp.in
+@@ -0,0 +1,24 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++// Generated by CMake from cmake/config_values.hpp.in. Include <mpcabi/config.hpp> instead of this file.
++
++#pragma once
++
++#define MPCABI_CONFIGURED_MAX_FUNCTION_COUNT @MPCABI_MAX_FUNCTION_COUNT@
++#define MPCABI_CONFIGURED_MAX_CALLBACK_TYPE_COUNT @MPCABI_MAX_CALLBACK_TYPE_COUNT@
++#define MPCABI_CONFIGURED_MAX_CALLBACK_SLOT_COUNT @MPCABI_MAX_CALLBACK_SLOT_COUNT@
++#define MPCABI_CONFIGURED_MAX_CALLBACK_OBJECT_COUNT @MPCABI_MAX_CALLBACK_OBJECT_COUNT@
++#define MPCABI_CONFIGURED_MAX_FRAME_DEPTH @MPCABI_MAX_FRAME_DEPTH@
++#define MPCABI_CONFIGURED_MAX_FUNCTION_NAME_BYTES @MPCABI_MAX_FUNCTION_NAME_BYTES@
++#define MPCABI_CONFIGURED_MAX_CALLBACK_TYPE_NAME_BYTES @MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES@
++#define MPCABI_CONFIGURED_MAX_CALLBACK_POINTER_COPY_COUNT @MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT@
++#define MPCABI_CONFIGURED_MAX_OBJECT_NAME_BYTES @MPCABI_MAX_OBJECT_NAME_BYTES@
++#define MPCABI_CONFIGURED_MAX_HEAP_SEGMENT_COUNT @MPCABI_MAX_HEAP_SEGMENT_COUNT@
++#define MPCABI_CONFIGURED_MAX_FAULT_MAPPED_HEAPS @MPCABI_MAX_FAULT_MAPPED_HEAPS@
++#define MPCABI_CONFIGURED_MAX_STACK_BYTES @MPCABI_MAX_STACK_BYTES@
++#define MPCABI_CONFIGURED_POSIX_PRIORITY_INHERITANCE @MPCABI_POSIX_PRIORITY_INHERITANCE@
++
++// Inline namespace selected by the layout-relevant values above.
++#define MPCABI_CONFIG_NAMESPACE @MPCABI_CONFIG_NAMESPACE@
++#define MPCABI_CONFIG_NAMESPACE_STRING "@MPCABI_CONFIG_NAMESPACE@"
+diff --git a/include/mpcabi/config.hpp b/include/mpcabi/config.hpp
+new file mode 100644
+index 0000000..3374755
+--- /dev/null
++++ b/include/mpcabi/config.hpp
+@@ -0,0 +1,170 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++/// \file
++/// Compile-time limits of the mpcabi build, as configured through CMake cache variables.
++///
++/// Every `MPCABI_X` macro below is defined from `MPCABI_CONFIGURED_X` in the generated <mpcabi/config_values.hpp>.
++/// Change a limit by reconfiguring mpcabi (for example `-DMPCABI_MAX_FUNCTION_COUNT=512`); defining `MPCABI_X` with
++/// a different value in a consumer stops the build with `#error`. All C++ declarations of the os, thread, heap and
++/// detail layers live in the inline namespace `MPCABI_CONFIG_NAMESPACE`, so objects built against different limits
++/// fail to link together; MSVC also reports the mismatch through `#pragma detect_mismatch`.
++
++#pragma once
++
++#include <mpcabi/config_values.hpp>
++
++#if defined(MPCABI_MAX_FUNCTION_COUNT)
++#if (MPCABI_MAX_FUNCTION_COUNT) != (MPCABI_CONFIGURED_MAX_FUNCTION_COUNT)
++#error                                                                                                                 \
++    "MPCABI_MAX_FUNCTION_COUNT differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_FUNCTION_COUNT); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_FUNCTION_COUNT MPCABI_CONFIGURED_MAX_FUNCTION_COUNT
++#endif
++
++#if defined(MPCABI_MAX_CALLBACK_TYPE_COUNT)
++#if (MPCABI_MAX_CALLBACK_TYPE_COUNT) != (MPCABI_CONFIGURED_MAX_CALLBACK_TYPE_COUNT)
++#error                                                                                                                 \
++    "MPCABI_MAX_CALLBACK_TYPE_COUNT differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_CALLBACK_TYPE_COUNT); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_CALLBACK_TYPE_COUNT MPCABI_CONFIGURED_MAX_CALLBACK_TYPE_COUNT
++#endif
++
++#if defined(MPCABI_MAX_CALLBACK_SLOT_COUNT)
++#if (MPCABI_MAX_CALLBACK_SLOT_COUNT) != (MPCABI_CONFIGURED_MAX_CALLBACK_SLOT_COUNT)
++#error                                                                                                                 \
++    "MPCABI_MAX_CALLBACK_SLOT_COUNT differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_CALLBACK_SLOT_COUNT); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_CALLBACK_SLOT_COUNT MPCABI_CONFIGURED_MAX_CALLBACK_SLOT_COUNT
++#endif
++
++#if defined(MPCABI_MAX_CALLBACK_OBJECT_COUNT)
++#if (MPCABI_MAX_CALLBACK_OBJECT_COUNT) != (MPCABI_CONFIGURED_MAX_CALLBACK_OBJECT_COUNT)
++#error                                                                                                                 \
++    "MPCABI_MAX_CALLBACK_OBJECT_COUNT differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_CALLBACK_OBJECT_COUNT); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_CALLBACK_OBJECT_COUNT MPCABI_CONFIGURED_MAX_CALLBACK_OBJECT_COUNT
++#endif
++
++#if defined(MPCABI_MAX_FRAME_DEPTH)
++#if (MPCABI_MAX_FRAME_DEPTH) != (MPCABI_CONFIGURED_MAX_FRAME_DEPTH)
++#error                                                                                                                 \
++    "MPCABI_MAX_FRAME_DEPTH differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_FRAME_DEPTH); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_FRAME_DEPTH MPCABI_CONFIGURED_MAX_FRAME_DEPTH
++#endif
++
++#if defined(MPCABI_MAX_FUNCTION_NAME_BYTES)
++#if (MPCABI_MAX_FUNCTION_NAME_BYTES) != (MPCABI_CONFIGURED_MAX_FUNCTION_NAME_BYTES)
++#error                                                                                                                 \
++    "MPCABI_MAX_FUNCTION_NAME_BYTES differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_FUNCTION_NAME_BYTES); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_FUNCTION_NAME_BYTES MPCABI_CONFIGURED_MAX_FUNCTION_NAME_BYTES
++#endif
++
++#if defined(MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES)
++#if (MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES) != (MPCABI_CONFIGURED_MAX_CALLBACK_TYPE_NAME_BYTES)
++#error                                                                                                                 \
++    "MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_CALLBACK_TYPE_NAME_BYTES); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES MPCABI_CONFIGURED_MAX_CALLBACK_TYPE_NAME_BYTES
++#endif
++
++#if defined(MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT)
++#if (MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT) != (MPCABI_CONFIGURED_MAX_CALLBACK_POINTER_COPY_COUNT)
++#error                                                                                                                 \
++    "MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_CALLBACK_POINTER_COPY_COUNT); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT MPCABI_CONFIGURED_MAX_CALLBACK_POINTER_COPY_COUNT
++#endif
++
++#if defined(MPCABI_MAX_OBJECT_NAME_BYTES)
++#if (MPCABI_MAX_OBJECT_NAME_BYTES) != (MPCABI_CONFIGURED_MAX_OBJECT_NAME_BYTES)
++#error                                                                                                                 \
++    "MPCABI_MAX_OBJECT_NAME_BYTES differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_OBJECT_NAME_BYTES); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_OBJECT_NAME_BYTES MPCABI_CONFIGURED_MAX_OBJECT_NAME_BYTES
++#endif
++
++#if defined(MPCABI_MAX_HEAP_SEGMENT_COUNT)
++#if (MPCABI_MAX_HEAP_SEGMENT_COUNT) != (MPCABI_CONFIGURED_MAX_HEAP_SEGMENT_COUNT)
++#error                                                                                                                 \
++    "MPCABI_MAX_HEAP_SEGMENT_COUNT differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_HEAP_SEGMENT_COUNT); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_HEAP_SEGMENT_COUNT MPCABI_CONFIGURED_MAX_HEAP_SEGMENT_COUNT
++#endif
++
++#if defined(MPCABI_MAX_FAULT_MAPPED_HEAPS)
++#if (MPCABI_MAX_FAULT_MAPPED_HEAPS) != (MPCABI_CONFIGURED_MAX_FAULT_MAPPED_HEAPS)
++#error                                                                                                                 \
++    "MPCABI_MAX_FAULT_MAPPED_HEAPS differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_FAULT_MAPPED_HEAPS); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_FAULT_MAPPED_HEAPS MPCABI_CONFIGURED_MAX_FAULT_MAPPED_HEAPS
++#endif
++
++#if defined(MPCABI_MAX_STACK_BYTES)
++#if (MPCABI_MAX_STACK_BYTES) != (MPCABI_CONFIGURED_MAX_STACK_BYTES)
++#error                                                                                                                 \
++    "MPCABI_MAX_STACK_BYTES differs from the value mpcabi was built with (MPCABI_CONFIGURED_MAX_STACK_BYTES); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_MAX_STACK_BYTES MPCABI_CONFIGURED_MAX_STACK_BYTES
++#endif
++
++#if defined(MPCABI_POSIX_PRIORITY_INHERITANCE)
++#if (MPCABI_POSIX_PRIORITY_INHERITANCE) != (MPCABI_CONFIGURED_POSIX_PRIORITY_INHERITANCE)
++#error                                                                                                                 \
++    "MPCABI_POSIX_PRIORITY_INHERITANCE differs from the value mpcabi was built with (MPCABI_CONFIGURED_POSIX_PRIORITY_INHERITANCE); reconfigure mpcabi instead of defining it"
++#endif
++#else
++#define MPCABI_POSIX_PRIORITY_INHERITANCE MPCABI_CONFIGURED_POSIX_PRIORITY_INHERITANCE
++#endif
++
++static_assert((MPCABI_MAX_FUNCTION_COUNT >= 1) && (MPCABI_MAX_FUNCTION_COUNT <= 65535),
++              "MPCABI_MAX_FUNCTION_COUNT must be in 1..65535");
++static_assert((MPCABI_MAX_CALLBACK_TYPE_COUNT >= 1) && (MPCABI_MAX_CALLBACK_TYPE_COUNT <= 4096),
++              "MPCABI_MAX_CALLBACK_TYPE_COUNT must be in 1..4096");
++static_assert((MPCABI_MAX_CALLBACK_SLOT_COUNT >= 1) && (MPCABI_MAX_CALLBACK_SLOT_COUNT <= 4096),
++              "MPCABI_MAX_CALLBACK_SLOT_COUNT must be in 1..4096");
++static_assert((MPCABI_MAX_CALLBACK_OBJECT_COUNT >= 1) && (MPCABI_MAX_CALLBACK_OBJECT_COUNT <= 65535),
++              "MPCABI_MAX_CALLBACK_OBJECT_COUNT must be in 1..65535");
++static_assert((MPCABI_MAX_FRAME_DEPTH >= 2) && (MPCABI_MAX_FRAME_DEPTH <= 1024),
++              "MPCABI_MAX_FRAME_DEPTH must be in 2..1024");
++static_assert((MPCABI_MAX_FUNCTION_NAME_BYTES >= 32) && (MPCABI_MAX_FUNCTION_NAME_BYTES <= 1024),
++              "MPCABI_MAX_FUNCTION_NAME_BYTES must be in 32..1024");
++static_assert((MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES >= 32) && (MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES <= 4096),
++              "MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES must be in 32..4096");
++static_assert((MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT >= 0) && (MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT <= 64),
++              "MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT must be in 0..64");
++static_assert((MPCABI_MAX_OBJECT_NAME_BYTES >= 32) && (MPCABI_MAX_OBJECT_NAME_BYTES <= 200),
++              "MPCABI_MAX_OBJECT_NAME_BYTES must be in 32..200");
++static_assert((MPCABI_MAX_HEAP_SEGMENT_COUNT >= 1) && (MPCABI_MAX_HEAP_SEGMENT_COUNT <= 65535),
++              "MPCABI_MAX_HEAP_SEGMENT_COUNT must be in 1..65535");
++static_assert((MPCABI_MAX_FAULT_MAPPED_HEAPS >= 1) && (MPCABI_MAX_FAULT_MAPPED_HEAPS <= 1024),
++              "MPCABI_MAX_FAULT_MAPPED_HEAPS must be in 1..1024");
++static_assert((MPCABI_MAX_STACK_BYTES >= 4096) && (MPCABI_MAX_STACK_BYTES <= 1073741824),
++              "MPCABI_MAX_STACK_BYTES must be in 4096..1073741824");
++static_assert((MPCABI_POSIX_PRIORITY_INHERITANCE == 0) || (MPCABI_POSIX_PRIORITY_INHERITANCE == 1),
++              "MPCABI_POSIX_PRIORITY_INHERITANCE must be 0 or 1");
++
++#if defined(_MSC_VER)
++#pragma detect_mismatch("mpcabi_config", MPCABI_CONFIG_NAMESPACE_STRING)
++#endif
++
++/// Opens the configuration-specific inline namespace inside an mpcabi namespace. Pair with MPCABI_END_NAMESPACE.
++#define MPCABI_BEGIN_NAMESPACE                                                                                         \
++    inline namespace MPCABI_CONFIG_NAMESPACE                                                                           \
++    {
++/// Closes the namespace opened by MPCABI_BEGIN_NAMESPACE.
++#define MPCABI_END_NAMESPACE }
+-- 
+2.54.0.windows.1
+

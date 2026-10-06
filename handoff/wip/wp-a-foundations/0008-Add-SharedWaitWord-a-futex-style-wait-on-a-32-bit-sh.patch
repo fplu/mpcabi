@@ -1,0 +1,1064 @@
+From b5e76919269192d10c449fb6443f1769f6e07df7 Mon Sep 17 00:00:00 2001
+From: Plumerault <rdlab@unveil-instruments.com>
+Date: Tue, 6 Oct 2026 15:46:02 +0200
+Subject: [PATCH 08/15] Add SharedWaitWord, a futex-style wait on a 32-bit
+ shared word
+
+SharedWaitWordRef::wait(seen[, deadline]), wakeOne and wakeAll sleep on
+and wake a 32-bit atomic in shared memory from any process.
+
+Linux: FUTEX_WAIT_BITSET on the shared word (no FUTEX_PRIVATE_FLAG) with
+FUTEX_BITSET_MATCH_ANY and an absolute CLOCK_MONOTONIC deadline, looping
+on EINTR and EAGAIN; SYS_futex_time64 where a 32-bit ABI has a 64-bit
+time_t. Other POSIX systems stop at #error.
+
+Windows: one auto-reset event cannot wake several sleepers without losing
+wake-ups, so each wake closes a generation and signals a manual-reset
+event named after it (derived from the object name and role). Sleepers
+open the event of the generation they read, re-check the generation and
+the word, then sleep; a sleeper count lets wakes without sleepers skip
+the kernel. Spurious returns are allowed and callers loop.
+
+Tests: wake, immediate return, timeout, wakeAll waking 8 threads, an
+eventcount stress with per-thread handles, and a cross-process round trip
+through the new mpcabi_sync_child helper.
+
+---
+ CMakeLists.txt                      |   9 +-
+ include/mpcabi/thread.hpp           |   1 +
+ include/mpcabi/thread/wait_word.hpp | 112 +++++++++++++
+ src/thread/posix/wait_word.cpp      | 156 +++++++++++++++++
+ src/thread/wait_word_common.cpp     |  25 +++
+ src/thread/windows/wait_word.cpp    | 249 ++++++++++++++++++++++++++++
+ tests/CMakeLists.txt                |  22 ++-
+ tests/support/sync_test_block.hpp   |  58 +++++++
+ tests/sync_child.cpp                |  88 ++++++++++
+ tests/test_thread.cpp               | 205 +++++++++++++++++++++++
+ 10 files changed, 921 insertions(+), 4 deletions(-)
+ create mode 100644 include/mpcabi/thread/wait_word.hpp
+ create mode 100644 src/thread/posix/wait_word.cpp
+ create mode 100644 src/thread/wait_word_common.cpp
+ create mode 100644 src/thread/windows/wait_word.cpp
+ create mode 100644 tests/support/sync_test_block.hpp
+ create mode 100644 tests/sync_child.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 30244c7..1df49f3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -52,7 +52,8 @@ else()
+ endif()
+ set_target_properties(mpcabi_os PROPERTIES EXPORT_NAME os)
+ 
+-add_library(mpcabi_thread STATIC src/thread/context.cpp src/thread/legacy_shared_sync_common.cpp)
++add_library(mpcabi_thread STATIC src/thread/context.cpp src/thread/legacy_shared_sync_common.cpp
++                                 src/thread/wait_word_common.cpp)
+ add_library(mpcabi::thread ALIAS mpcabi_thread)
+ target_compile_features(mpcabi_thread PUBLIC cxx_std_17)
+ target_include_directories(
+@@ -63,10 +64,12 @@ target_include_directories(
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+ target_link_libraries(mpcabi_thread PUBLIC mpcabi::os)
+ if(WIN32)
+-    target_sources(mpcabi_thread PRIVATE src/thread/windows/local_mutex.cpp src/thread/windows/legacy_shared_sync.cpp)
++    target_sources(mpcabi_thread PRIVATE src/thread/windows/local_mutex.cpp src/thread/windows/legacy_shared_sync.cpp
++                                         src/thread/windows/wait_word.cpp)
+     target_compile_definitions(mpcabi_thread PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+ else()
+-    target_sources(mpcabi_thread PRIVATE src/thread/posix/local_mutex.cpp src/thread/posix/legacy_shared_sync.cpp)
++    target_sources(mpcabi_thread PRIVATE src/thread/posix/local_mutex.cpp src/thread/posix/legacy_shared_sync.cpp
++                                         src/thread/posix/wait_word.cpp)
+     target_link_libraries(mpcabi_thread PUBLIC Threads::Threads)
+ endif()
+ set_target_properties(mpcabi_thread PROPERTIES EXPORT_NAME thread)
+diff --git a/include/mpcabi/thread.hpp b/include/mpcabi/thread.hpp
+index 9f695d6..95c7ddb 100644
+--- a/include/mpcabi/thread.hpp
++++ b/include/mpcabi/thread.hpp
+@@ -10,3 +10,4 @@
+ #include <mpcabi/thread/error.hpp>
+ #include <mpcabi/thread/event.hpp>
+ #include <mpcabi/thread/local_mutex.hpp>
++#include <mpcabi/thread/wait_word.hpp>
+diff --git a/include/mpcabi/thread/wait_word.hpp b/include/mpcabi/thread/wait_word.hpp
+new file mode 100644
+index 0000000..0ae483c
+--- /dev/null
++++ b/include/mpcabi/thread/wait_word.hpp
+@@ -0,0 +1,112 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++/// \file
++/// Futex-style sleeping on a 32-bit word in shared memory, across threads and processes.
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <mpcabi/config.hpp>
++#include <mpcabi/os/name.hpp>
++
++namespace mpcabi::thread
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    /// A 32-bit word in shared memory that threads of any process can sleep on until it changes.
++    ///
++    /// `value` is the word. The owner of the containing object gives it a meaning, changes it with atomic
++    /// operations, then wakes the sleepers through a SharedWaitWordRef. `generation` and `sleepers` are wake
++    /// bookkeeping of the Windows implementation; Linux sleeps on `value` with a futex and leaves them at zero.
++    ///
++    /// Eventcount use, where producers publish entries elsewhere and bump `value` after each one:
++    /// \code
++    /// for (;;)
++    /// {
++    ///     const std::uint32_t seen = ref.value().load(std::memory_order_acquire);
++    ///     if (scanAndProcessEntries())
++    ///     {
++    ///         continue;
++    ///     }
++    ///     ref.wait(seen); // returns at once when a producer bumped value after the load
++    /// }
++    /// // Producer: publish the entry, then
++    /// ref.value().fetch_add(1U, std::memory_order_acq_rel);
++    /// ref.wakeAll();
++    /// \endcode
++    struct SharedWaitWord final
++    {
++        /// The waited word.
++        std::atomic<std::uint32_t> value;
++
++        /// Windows: number of wakes that found sleepers; names the broadcast event of the next wake.
++        std::atomic<std::uint32_t> generation;
++
++        /// Windows: threads currently sleeping or about to sleep, so wakes without sleepers skip the kernel.
++        std::atomic<std::uint32_t> sleepers;
++
++        std::atomic<std::uint32_t> reserved;
++    };
++
++    static_assert(std::atomic<std::uint32_t>::is_always_lock_free, "shared wait words need lock-free 32-bit atomics");
++    static_assert((sizeof(std::atomic<std::uint32_t>) == 4U) && (alignof(std::atomic<std::uint32_t>) == 4U),
++                  "a futex word must be a plain aligned 32-bit integer");
++    static_assert(sizeof(SharedWaitWord) == 16U, "SharedWaitWord is part of shared layouts");
++
++    /// Constructs `word` holding `initialValue` in freshly mapped shared memory. Only the creator of the containing
++    /// object calls it, before the object is published to other processes.
++    void initializeSharedWaitWord(SharedWaitWord& word, std::uint32_t initialValue) noexcept;
++
++    /// Process-local handle used to sleep on and wake a SharedWaitWord.
++    ///
++    /// Callers change `value` before waking; a wake that precedes the change can be missed by a sleeper that loaded
++    /// the old value. Waits may return spuriously, so callers re-check their condition in a loop. Thread-safe: any
++    /// number of threads may wait and wake through one handle.
++    class SharedWaitWordRef final
++    {
++      public:
++        /// `objectName` and `role` identify the word across processes: every process passes the name of the shared
++        /// object that holds the word and the same role number. Windows creates or opens the wake semaphores
++        /// derived from them once, in `access.objectNamespace`; Linux ignores them. A null `objectName` limits the
++        /// word to the threads of this process. Throws os::Error when the wake objects cannot be created.
++        SharedWaitWordRef(SharedWaitWord& word, const char* objectName, std::uint32_t role,
++                          const os::ObjectAccess& access = {});
++
++        ~SharedWaitWordRef() noexcept;
++
++        SharedWaitWordRef(const SharedWaitWordRef&) = delete;
++        SharedWaitWordRef& operator=(const SharedWaitWordRef&) = delete;
++        SharedWaitWordRef(SharedWaitWordRef&& other) noexcept;
++        SharedWaitWordRef& operator=(SharedWaitWordRef&& other) noexcept;
++
++        /// The waited word.
++        std::atomic<std::uint32_t>& value() noexcept;
++
++        /// Sleeps while the word holds `seen`. Returns true; the word may still hold `seen` (spurious wake).
++        bool wait(std::uint32_t seen) noexcept;
++
++        /// Sleeps while the word holds `seen`, until the monotonic `deadline`. Returns false when the deadline
++        /// passed, true otherwise; the word may still hold `seen` (spurious wake).
++        bool wait(std::uint32_t seen, std::chrono::steady_clock::time_point deadline) noexcept;
++
++        /// Wakes at least one sleeper; only correct when any sleeper can act on the change. Windows wakes all.
++        void wakeOne() noexcept;
++
++        /// Wakes every sleeper.
++        void wakeAll() noexcept;
++
++      private:
++        friend struct SharedWaitWordAccess;
++
++        SharedWaitWord* word_;
++
++        /// Windows: prefix of the per-generation event names and their security descriptor. Unused on Linux.
++        void* native_;
++    };
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::thread
+diff --git a/src/thread/posix/wait_word.cpp b/src/thread/posix/wait_word.cpp
+new file mode 100644
+index 0000000..6ee7eae
+--- /dev/null
++++ b/src/thread/posix/wait_word.cpp
+@@ -0,0 +1,156 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++#include <mpcabi/thread/wait_word.hpp>
++
++#if !defined(__linux__)
++#error "SharedWaitWord needs Linux futexes; this POSIX platform is not supported"
++#endif
++
++#include <cerrno>
++#include <chrono>
++#include <climits>
++#include <cstdint>
++#include <ctime>
++#include <exception>
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++namespace mpcabi::thread
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    namespace
++    {
++        // A 32-bit ABI built with a 64-bit time_t must use the time64 call: SYS_futex expects the old 32-bit
++        // timespec there.
++#if defined(SYS_futex_time64) && !defined(SYS_futex)
++        constexpr long FutexSyscall = SYS_futex_time64;
++#elif defined(SYS_futex_time64)
++        constexpr long FutexSyscall = (sizeof(time_t) > sizeof(long)) ? SYS_futex_time64 : SYS_futex;
++#else
++        constexpr long FutexSyscall = SYS_futex;
++#endif
++
++        /// Longest single futex sleep. Longer deadlines sleep in steps, so the timespec arithmetic cannot overflow.
++        constexpr std::chrono::seconds MaxSleepStep{3600};
++
++        /// Shared (not FUTEX_PRIVATE_FLAG) futex call on `word`, so sleepers and wakers may be in any process that
++        /// maps it. FUTEX_WAIT_BITSET takes an absolute CLOCK_MONOTONIC deadline.
++        long futex(std::atomic<std::uint32_t>& word, const int operation, const std::uint32_t value,
++                   const timespec* const deadline) noexcept
++        {
++            return ::syscall(FutexSyscall, reinterpret_cast<std::uint32_t*>(&word), operation, value, deadline, nullptr,
++                             FUTEX_BITSET_MATCH_ANY);
++        }
++
++        /// Absolute CLOCK_MONOTONIC time at the earlier of `deadline` and now + MaxSleepStep.
++        timespec monotonicDeadline(const std::chrono::steady_clock::time_point deadline) noexcept
++        {
++            timespec now{};
++            static_cast<void>(::clock_gettime(CLOCK_MONOTONIC, &now));
++            auto remaining = deadline - std::chrono::steady_clock::now();
++            if (remaining < std::chrono::steady_clock::duration::zero())
++            {
++                remaining = std::chrono::steady_clock::duration::zero();
++            }
++            if (remaining > MaxSleepStep)
++            {
++                remaining = MaxSleepStep;
++            }
++            const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() +
++                                     static_cast<std::chrono::nanoseconds::rep>(now.tv_nsec);
++            timespec result{};
++            result.tv_sec = now.tv_sec + static_cast<time_t>(nanoseconds / 1000000000LL);
++            result.tv_nsec = static_cast<long>(nanoseconds % 1000000000LL);
++            return result;
++        }
++    } // namespace
++
++    SharedWaitWordRef::SharedWaitWordRef(SharedWaitWord& word, const char* const objectName, const std::uint32_t role,
++                                         const os::ObjectAccess& access)
++        : word_{&word}, native_{nullptr}
++    {
++        static_cast<void>(objectName);
++        static_cast<void>(role);
++        static_cast<void>(access);
++    }
++
++    SharedWaitWordRef::~SharedWaitWordRef() noexcept = default;
++
++    SharedWaitWordRef::SharedWaitWordRef(SharedWaitWordRef&& other) noexcept : word_{other.word_}, native_{nullptr} {}
++
++    SharedWaitWordRef& SharedWaitWordRef::operator=(SharedWaitWordRef&& other) noexcept
++    {
++        word_ = other.word_;
++        native_ = nullptr;
++        return *this;
++    }
++
++    bool SharedWaitWordRef::wait(const std::uint32_t seen) noexcept
++    {
++        for (;;)
++        {
++            if (word_->value.load(std::memory_order_acquire) != seen)
++            {
++                return true;
++            }
++            if (futex(word_->value, FUTEX_WAIT_BITSET, seen, nullptr) == 0)
++            {
++                return true;
++            }
++            const int error = errno;
++            if (error == EAGAIN)
++            {
++                return true;
++            }
++            if (error != EINTR)
++            {
++                std::terminate();
++            }
++        }
++    }
++
++    bool SharedWaitWordRef::wait(const std::uint32_t seen,
++                                 const std::chrono::steady_clock::time_point deadline) noexcept
++    {
++        for (;;)
++        {
++            if (word_->value.load(std::memory_order_acquire) != seen)
++            {
++                return true;
++            }
++            if (std::chrono::steady_clock::now() >= deadline)
++            {
++                return false;
++            }
++            const timespec sleepUntil = monotonicDeadline(deadline);
++            if (futex(word_->value, FUTEX_WAIT_BITSET, seen, &sleepUntil) == 0)
++            {
++                return true;
++            }
++            const int error = errno;
++            if (error == EAGAIN)
++            {
++                return true;
++            }
++            if ((error != EINTR) && (error != ETIMEDOUT))
++            {
++                std::terminate();
++            }
++        }
++    }
++
++    void SharedWaitWordRef::wakeOne() noexcept
++    {
++        static_cast<void>(futex(word_->value, FUTEX_WAKE_BITSET, 1U, nullptr));
++    }
++
++    void SharedWaitWordRef::wakeAll() noexcept
++    {
++        static_cast<void>(futex(word_->value, FUTEX_WAKE_BITSET, static_cast<std::uint32_t>(INT_MAX), nullptr));
++    }
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::thread
+diff --git a/src/thread/wait_word_common.cpp b/src/thread/wait_word_common.cpp
+new file mode 100644
+index 0000000..ae9d697
+--- /dev/null
++++ b/src/thread/wait_word_common.cpp
+@@ -0,0 +1,25 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++#include <mpcabi/thread/wait_word.hpp>
++#include <new>
++
++namespace mpcabi::thread
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    void initializeSharedWaitWord(SharedWaitWord& word, const std::uint32_t initialValue) noexcept
++    {
++        new (&word.value) std::atomic<std::uint32_t>{initialValue};
++        new (&word.generation) std::atomic<std::uint32_t>{0U};
++        new (&word.sleepers) std::atomic<std::uint32_t>{0U};
++        new (&word.reserved) std::atomic<std::uint32_t>{0U};
++    }
++
++    std::atomic<std::uint32_t>& SharedWaitWordRef::value() noexcept
++    {
++        return word_->value;
++    }
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::thread
+diff --git a/src/thread/windows/wait_word.cpp b/src/thread/windows/wait_word.cpp
+new file mode 100644
+index 0000000..26803fc
+--- /dev/null
++++ b/src/thread/windows/wait_word.cpp
+@@ -0,0 +1,249 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++// Windows has no cross-process futex, and one auto-reset event cannot wake several sleepers without losing wake-ups.
++// Each wake instead closes a generation and signals a manual-reset event named after it:
++//
++// - A sleeper counts itself in `sleepers`, reads the generation g, creates or opens the event "<prefix>g", re-checks
++//   the generation and the word, and sleeps on the event.
++// - A waker that finds sleepers takes g = generation++ and signals event "<prefix>g".
++//
++// A sleeper that saw generation g before the increment holds a handle to event g, so the waker signals the very
++// object it sleeps on; a sleeper that reads the generation after the increment returns at once. Later sleepers use
++// the next name, so a signaled event never needs a reset. Events live only while a sleeper or waker holds them,
++// and a sleeper that dies leaves nothing behind except a stale `sleepers` count, which costs wakes a few syscalls.
++
++#include "../../os/windows/kernel_object.hpp"
++
++#include <chrono>
++#include <cstdint>
++#include <exception>
++#include <mpcabi/detail/static_string.hpp>
++#include <mpcabi/os/error.hpp>
++#include <mpcabi/thread/wait_word.hpp>
++#include <new>
++#include <string>
++#include <windows.h>
++
++namespace mpcabi::thread
++{
++    MPCABI_BEGIN_NAMESPACE
++
++    namespace
++    {
++        using EventName = mpcabi::detail::StaticString<MAX_PATH>;
++
++        /// Room kept after the prefix for the decimal generation.
++        constexpr std::size_t GenerationDigits = 10U;
++
++        constexpr DWORD MaxFiniteWaitMilliseconds = INFINITE - 1U;
++
++        /// Milliseconds until `deadline`, rounded up so the sleep never ends before it.
++        DWORD remainingMilliseconds(const std::chrono::steady_clock::time_point deadline) noexcept
++        {
++            const auto now = std::chrono::steady_clock::now();
++            if (deadline <= now)
++            {
++                return 0U;
++            }
++            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
++            return (remaining >= static_cast<long long>(MaxFiniteWaitMilliseconds)) ? MaxFiniteWaitMilliseconds
++                                                                                    : static_cast<DWORD>(remaining);
++        }
++    } // namespace
++
++    /// Per-handle state: the event name prefix and the security of created events.
++    struct WaitWordNative final
++    {
++        EventName prefix;
++        os::native::SecurityAttributes security;
++
++        explicit WaitWordNative(const char* const sddl) : prefix{}, security{sddl} {}
++
++        EventName eventName(const std::uint32_t generation) const noexcept
++        {
++            EventName name = prefix;
++            name.appendUnsigned(generation);
++            return name;
++        }
++    };
++
++    /// Outcome of one sleep on a word, optionally together with one more kernel object.
++    enum class WordSleepResult
++    {
++        Woken,
++        TimedOut,
++        ExtraSignaled,
++        ExtraAbandoned
++    };
++
++    /// Internals shared with waitForDoorbellOrPeer.
++    struct SharedWaitWordAccess final
++    {
++        static WordSleepResult sleep(SharedWaitWordRef& ref, const std::uint32_t seen, const bool hasDeadline,
++                                     const std::chrono::steady_clock::time_point deadline, HANDLE const extra) noexcept
++        {
++            SharedWaitWord& word = *ref.word_;
++            auto& native = *static_cast<WaitWordNative*>(ref.native_);
++            word.sleepers.fetch_add(1U, std::memory_order_seq_cst);
++            const std::uint32_t generation = word.generation.load(std::memory_order_seq_cst);
++            const EventName name = native.eventName(generation);
++            HANDLE const event = ::CreateEventA(native.security.get(), TRUE, FALSE, name.c_str());
++            if (event == nullptr)
++            {
++                std::terminate();
++            }
++            WordSleepResult result = WordSleepResult::Woken;
++            if ((word.generation.load(std::memory_order_seq_cst) == generation) &&
++                (word.value.load(std::memory_order_seq_cst) == seen))
++            {
++                const HANDLE handles[2] = {event, extra};
++                const DWORD count = (extra == nullptr) ? 1U : 2U;
++                for (;;)
++                {
++                    const DWORD status = ::WaitForMultipleObjects(
++                        count, handles, FALSE, hasDeadline ? remainingMilliseconds(deadline) : INFINITE);
++                    if (status == WAIT_OBJECT_0)
++                    {
++                        result = WordSleepResult::Woken;
++                        break;
++                    }
++                    if (status == (WAIT_OBJECT_0 + 1U))
++                    {
++                        result = WordSleepResult::ExtraSignaled;
++                        break;
++                    }
++                    if (status == (WAIT_ABANDONED_0 + 1U))
++                    {
++                        result = WordSleepResult::ExtraAbandoned;
++                        break;
++                    }
++                    if ((status == WAIT_TIMEOUT) && (std::chrono::steady_clock::now() >= deadline))
++                    {
++                        result = WordSleepResult::TimedOut;
++                        break;
++                    }
++                    if (status != WAIT_TIMEOUT)
++                    {
++                        std::terminate();
++                    }
++                }
++            }
++            static_cast<void>(::CloseHandle(event));
++            word.sleepers.fetch_sub(1U, std::memory_order_seq_cst);
++            return result;
++        }
++
++        static void wake(SharedWaitWordRef& ref) noexcept
++        {
++            SharedWaitWord& word = *ref.word_;
++            auto& native = *static_cast<WaitWordNative*>(ref.native_);
++            // Pairs with the sleeper's registration: either this load sees the sleeper, or the sleeper sees the
++            // caller's change of the word and does not sleep.
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            if (word.sleepers.load(std::memory_order_seq_cst) == 0U)
++            {
++                return;
++            }
++            const std::uint32_t generation = word.generation.fetch_add(1U, std::memory_order_seq_cst);
++            const EventName name = native.eventName(generation);
++            HANDLE const event = ::CreateEventA(native.security.get(), TRUE, FALSE, name.c_str());
++            if (event == nullptr)
++            {
++                std::terminate();
++            }
++            static_cast<void>(::SetEvent(event));
++            static_cast<void>(::CloseHandle(event));
++        }
++    };
++
++    SharedWaitWordRef::SharedWaitWordRef(SharedWaitWord& word, const char* const objectName, const std::uint32_t role,
++                                         const os::ObjectAccess& access)
++        : word_{&word}, native_{nullptr}
++    {
++        auto* const native = new WaitWordNative{access.windowsSecurityDescriptor};
++        try
++        {
++            if (objectName != nullptr)
++            {
++                native->prefix.append(
++                    os::native::derivedObjectName(access.objectNamespace, objectName, "ww", role).c_str());
++            }
++            else
++            {
++                // A process-local word: the word address identifies it among the threads of this process.
++                native->prefix.append("Local\\mpcabi.ww.");
++                native->prefix.appendUnsigned(static_cast<std::uint64_t>(::GetCurrentProcessId()));
++                native->prefix.appendChar('.');
++                native->prefix.appendUnsigned(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&word)));
++            }
++            native->prefix.appendChar('.');
++            if (native->prefix.truncated() || ((native->prefix.size() + GenerationDigits) >= MAX_PATH))
++            {
++                throw os::Error{"derived kernel object name is too long"};
++            }
++            // Fails here, not in a noexcept wait, when the name or the security descriptor is unusable.
++            const EventName probe = native->eventName(word.generation.load(std::memory_order_acquire));
++            HANDLE const event = ::CreateEventA(native->security.get(), TRUE, FALSE, probe.c_str());
++            if (event == nullptr)
++            {
++                os::throwSystemError("CreateEventA wait word");
++            }
++            static_cast<void>(::CloseHandle(event));
++        }
++        catch (...)
++        {
++            delete native;
++            throw;
++        }
++        native_ = native;
++    }
++
++    SharedWaitWordRef::~SharedWaitWordRef() noexcept
++    {
++        delete static_cast<WaitWordNative*>(native_);
++    }
++
++    SharedWaitWordRef::SharedWaitWordRef(SharedWaitWordRef&& other) noexcept
++        : word_{other.word_}, native_{other.native_}
++    {
++        other.native_ = nullptr;
++    }
++
++    SharedWaitWordRef& SharedWaitWordRef::operator=(SharedWaitWordRef&& other) noexcept
++    {
++        if (this != &other)
++        {
++            delete static_cast<WaitWordNative*>(native_);
++            word_ = other.word_;
++            native_ = other.native_;
++            other.native_ = nullptr;
++        }
++        return *this;
++    }
++
++    bool SharedWaitWordRef::wait(const std::uint32_t seen) noexcept
++    {
++        static_cast<void>(
++            SharedWaitWordAccess::sleep(*this, seen, false, std::chrono::steady_clock::time_point::max(), nullptr));
++        return true;
++    }
++
++    bool SharedWaitWordRef::wait(const std::uint32_t seen,
++                                 const std::chrono::steady_clock::time_point deadline) noexcept
++    {
++        return SharedWaitWordAccess::sleep(*this, seen, true, deadline, nullptr) != WordSleepResult::TimedOut;
++    }
++
++    void SharedWaitWordRef::wakeOne() noexcept
++    {
++        SharedWaitWordAccess::wake(*this);
++    }
++
++    void SharedWaitWordRef::wakeAll() noexcept
++    {
++        SharedWaitWordAccess::wake(*this);
++    }
++
++    MPCABI_END_NAMESPACE
++} // namespace mpcabi::thread
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index cad6f2c..d28249c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -35,8 +35,28 @@ endfunction()
+ mpcabi_add_library_test(mpcabi_os_tests os test_os.cpp)
+ target_link_libraries(mpcabi_os_tests PRIVATE mpcabi::os)
+ 
+-mpcabi_add_library_test(mpcabi_thread_tests thread test_thread.cpp)
++if(WIN32)
++    set(MPCABI_TEST_PROCESS_SOURCE support/process_windows.cpp)
++else()
++    set(MPCABI_TEST_PROCESS_SOURCE support/process_posix.cpp)
++endif()
++
++# Child process of the synchronization tests: holds locks or tokens in another process and gets killed.
++add_executable(mpcabi_sync_child sync_child.cpp)
++target_compile_features(mpcabi_sync_child PRIVATE cxx_std_17)
++target_include_directories(mpcabi_sync_child PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
++target_link_libraries(mpcabi_sync_child PRIVATE mpcabi::heap)
++mpcabi_apply_warnings(mpcabi_sync_child)
++mpcabi_apply_coverage(mpcabi_sync_child)
++
++mpcabi_add_library_test(mpcabi_thread_tests thread test_thread.cpp ${MPCABI_TEST_PROCESS_SOURCE})
+ target_link_libraries(mpcabi_thread_tests PRIVATE mpcabi::thread)
++target_include_directories(mpcabi_thread_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
++target_compile_definitions(mpcabi_thread_tests PRIVATE "MPCABI_TEST_SYNC_CHILD=\"$<TARGET_FILE:mpcabi_sync_child>\"")
++add_dependencies(mpcabi_thread_tests mpcabi_sync_child)
++if(WIN32)
++    target_compile_definitions(mpcabi_thread_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
++endif()
+ 
+ mpcabi_add_library_test(mpcabi_rpc_tests rpc test_stack.cpp test_registry.cpp test_rpc.cpp)
+ target_link_libraries(mpcabi_rpc_tests PRIVATE mpcabi::rpc)
+diff --git a/tests/support/sync_test_block.hpp b/tests/support/sync_test_block.hpp
+new file mode 100644
+index 0000000..d693e08
+--- /dev/null
++++ b/tests/support/sync_test_block.hpp
+@@ -0,0 +1,58 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++// Shared-memory layout used by the synchronization tests and their child process (mpcabi_sync_child).
++
++#pragma once
++
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <mpcabi/os/shared_memory.hpp>
++#include <mpcabi/thread/wait_word.hpp>
++#include <new>
++#include <string>
++
++namespace mpcabi::test
++{
++
++    struct SyncTestBlock final
++    {
++        /// Child to parent: the child reached its next step.
++        mpcabi::thread::SharedWaitWord ready;
++
++        /// Parent to child: continue.
++        mpcabi::thread::SharedWaitWord go;
++
++        /// Child to parent: finished.
++        mpcabi::thread::SharedWaitWord done;
++    };
++
++    constexpr std::uint32_t ReadyRole = 0U;
++    constexpr std::uint32_t GoRole = 1U;
++    constexpr std::uint32_t DoneRole = 2U;
++
++    /// Size of the shared object holding a SyncTestBlock; larger than a page so Windows reports it exactly.
++    constexpr std::size_t SyncTestBlockBytes = 65536U;
++
++    /// Sleeps on `ref` until its word differs from `seen` or `timeout` passes; returns the last value read.
++    inline std::uint32_t waitForChange(mpcabi::thread::SharedWaitWordRef& ref, const std::uint32_t seen,
++                                       const std::chrono::milliseconds timeout)
++    {
++        const auto deadline = std::chrono::steady_clock::now() + timeout;
++        std::uint32_t value = ref.value().load(std::memory_order_acquire);
++        while ((value == seen) && ref.wait(seen, deadline))
++        {
++            value = ref.value().load(std::memory_order_acquire);
++        }
++        return ref.value().load(std::memory_order_acquire);
++    }
++
++    /// Stores `value` in the word of `ref` and wakes its sleepers.
++    inline void publish(mpcabi::thread::SharedWaitWordRef& ref, const std::uint32_t value)
++    {
++        ref.value().store(value, std::memory_order_release);
++        ref.wakeAll();
++    }
++
++} // namespace mpcabi::test
+diff --git a/tests/sync_child.cpp b/tests/sync_child.cpp
+new file mode 100644
+index 0000000..4560706
+--- /dev/null
++++ b/tests/sync_child.cpp
+@@ -0,0 +1,88 @@
++// Copyright (c) fplu
++// SPDX-License-Identifier: MIT
++
++// Child process of the synchronization tests. Usage: mpcabi_sync_child <command> <block object name> [arguments]
++// Exit codes: 0 success, 2 usage error, 3 timeout, 4 exception.
++
++#include "support/sync_test_block.hpp"
++
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <exception>
++#include <mpcabi/os/shared_memory.hpp>
++#include <mpcabi/thread/wait_word.hpp>
++#include <string>
++#include <thread>
++
++namespace
++{
++    constexpr std::chrono::milliseconds StepTimeout{20000};
++
++    struct Block final
++    {
++        explicit Block(const char* const name)
++            : memory{mpcabi::os::SharedMemory::openExisting(name, mpcabi::test::SyncTestBlockBytes)},
++              block{static_cast<mpcabi::test::SyncTestBlock*>(memory.data())},
++              ready{block->ready, name, mpcabi::test::ReadyRole}, go{block->go, name, mpcabi::test::GoRole},
++              done{block->done, name, mpcabi::test::DoneRole}
++        {
++        }
++
++        mpcabi::os::SharedMemory memory;
++        mpcabi::test::SyncTestBlock* block;
++        mpcabi::thread::SharedWaitWordRef ready;
++        mpcabi::thread::SharedWaitWordRef go;
++        mpcabi::thread::SharedWaitWordRef done;
++    };
++
++    /// Reports readiness, sleeps until the parent says go, then reports completion.
++    int wakeRoundTrip(const char* const blockName)
++    {
++        Block block{blockName};
++        mpcabi::test::publish(block.ready, 1U);
++        if (mpcabi::test::waitForChange(block.go, 0U, StepTimeout) == 0U)
++        {
++            return 3;
++        }
++        mpcabi::test::publish(block.done, 1U);
++        return 0;
++    }
++
++    [[noreturn]] void sleepUntilKilled()
++    {
++        for (;;)
++        {
++            std::this_thread::sleep_for(std::chrono::seconds{1});
++        }
++    }
++
++    int run(const int argc, char** const argv)
++    {
++        if (argc < 3)
++        {
++            return 2;
++        }
++        const std::string command{argv[1]};
++        const char* const blockName = argv[2];
++        if (command == "wake")
++        {
++            return wakeRoundTrip(blockName);
++        }
++        static_cast<void>(&sleepUntilKilled);
++        return 2;
++    }
++} // namespace
++
++int main(int argc, char** argv)
++{
++    try
++    {
++        return run(argc, argv);
++    }
++    catch (const std::exception& error)
++    {
++        std::fprintf(stderr, "mpcabi_sync_child: %s\n", error.what());
++        return 4;
++    }
++}
+diff --git a/tests/test_thread.cpp b/tests/test_thread.cpp
+index c399624..cf2a453 100644
+--- a/tests/test_thread.cpp
++++ b/tests/test_thread.cpp
+@@ -1,11 +1,216 @@
++#include "support/process.hpp"
++#include "support/sync_test_block.hpp"
++
+ #include <atomic>
+ #include <chrono>
++#include <cstdint>
+ #include <gtest/gtest.h>
++#include <memory>
++#include <mpcabi/os/shared_memory.hpp>
+ #include <mpcabi/thread.hpp>
+ #include <mpcabi/thread/legacy/shared_sync.hpp>
+ #include <mpcabi/thread/legacy/shared_sync_initialization.hpp>
+ #include <string>
+ #include <thread>
++#include <vector>
++
++namespace
++{
++    std::string uniqueSyncName(const char* const prefix)
++    {
++        static std::atomic<unsigned int> counter{0U};
++        return std::string{prefix} + "_" +
++               std::to_string(
++                   static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count())) +
++               "_" + std::to_string(counter.fetch_add(1U));
++    }
++
++    /// A SyncTestBlock in a new shared object, with one handle per word.
++    struct OwnedSyncBlock final
++    {
++        explicit OwnedSyncBlock(const std::string& objectName)
++            : name{objectName},
++              memory{mpcabi::os::SharedMemory::createNew(objectName, mpcabi::test::SyncTestBlockBytes)},
++              block{prepare(memory)}, ready{block->ready, name.c_str(), mpcabi::test::ReadyRole},
++              go{block->go, name.c_str(), mpcabi::test::GoRole}, done{block->done, name.c_str(), mpcabi::test::DoneRole}
++        {
++        }
++
++        static mpcabi::test::SyncTestBlock* prepare(mpcabi::os::SharedMemory& memory) noexcept
++        {
++            auto* const block = static_cast<mpcabi::test::SyncTestBlock*>(memory.data());
++            mpcabi::thread::initializeSharedWaitWord(block->ready, 0U);
++            mpcabi::thread::initializeSharedWaitWord(block->go, 0U);
++            mpcabi::thread::initializeSharedWaitWord(block->done, 0U);
++            return block;
++        }
++
++        std::string name;
++        mpcabi::os::SharedMemory memory;
++        mpcabi::test::SyncTestBlock* block;
++        mpcabi::thread::SharedWaitWordRef ready;
++        mpcabi::thread::SharedWaitWordRef go;
++        mpcabi::thread::SharedWaitWordRef done;
++    };
++
++    /// Waits up to one second for `count` registered sleepers (Windows bookkeeping; Linux just waits briefly).
++    void waitForSleepers(const mpcabi::thread::SharedWaitWord& word, const std::uint32_t count)
++    {
++        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
++#if defined(_WIN32)
++        while ((word.sleepers.load(std::memory_order_acquire) < count) && (std::chrono::steady_clock::now() < deadline))
++        {
++            std::this_thread::sleep_for(std::chrono::milliseconds{1});
++        }
++#else
++        static_cast<void>(word);
++        static_cast<void>(count);
++        static_cast<void>(deadline);
++        std::this_thread::sleep_for(std::chrono::milliseconds{50});
++#endif
++    }
++} // namespace
++
++TEST(WaitWord, WakesASleepingThread)
++{
++    mpcabi::thread::SharedWaitWord word{};
++    mpcabi::thread::initializeSharedWaitWord(word, 0U);
++    const std::string name = uniqueSyncName("mpcabi_ww_wake");
++    mpcabi::thread::SharedWaitWordRef ref{word, name.c_str(), 0U};
++    std::atomic<std::uint32_t> observed{0U};
++    std::thread sleeper{[&]()
++                        {
++                            mpcabi::thread::SharedWaitWordRef own{word, name.c_str(), 0U};
++                            observed.store(mpcabi::test::waitForChange(own, 0U, std::chrono::seconds{10}),
++                                           std::memory_order_release);
++                        }};
++    waitForSleepers(word, 1U);
++    mpcabi::test::publish(ref, 7U);
++    sleeper.join();
++    EXPECT_EQ(observed.load(std::memory_order_acquire), 7U);
++}
++
++TEST(WaitWord, ReturnsAtOnceWhenTheWordAlreadyChanged)
++{
++    mpcabi::thread::SharedWaitWord word{};
++    mpcabi::thread::initializeSharedWaitWord(word, 5U);
++    mpcabi::thread::SharedWaitWordRef ref{word, nullptr, 0U};
++    const auto start = std::chrono::steady_clock::now();
++    EXPECT_TRUE(ref.wait(4U));
++    EXPECT_TRUE(ref.wait(4U, start + std::chrono::seconds{10}));
++    EXPECT_TRUE((std::chrono::steady_clock::now() - start) < std::chrono::seconds{5});
++}
++
++TEST(WaitWord, TimesOutAtTheDeadline)
++{
++    mpcabi::thread::SharedWaitWord word{};
++    mpcabi::thread::initializeSharedWaitWord(word, 0U);
++    mpcabi::thread::SharedWaitWordRef ref{word, nullptr, 0U};
++    const auto start = std::chrono::steady_clock::now();
++    const auto deadline = start + std::chrono::milliseconds{60};
++    bool timedOut = false;
++    while (!timedOut)
++    {
++        timedOut = !ref.wait(0U, deadline);
++    }
++    EXPECT_TRUE(std::chrono::steady_clock::now() >= deadline);
++    EXPECT_FALSE(ref.wait(0U, start));
++}
++
++TEST(WaitWord, WakeAllWakesEverySleeper)
++{
++    constexpr std::uint32_t SleeperCount = 8U;
++    mpcabi::thread::SharedWaitWord word{};
++    mpcabi::thread::initializeSharedWaitWord(word, 0U);
++    const std::string name = uniqueSyncName("mpcabi_ww_all");
++    mpcabi::thread::SharedWaitWordRef ref{word, name.c_str(), 1U};
++    std::atomic<std::uint32_t> woken{0U};
++    std::vector<std::thread> sleepers{};
++    for (std::uint32_t index = 0U; index < SleeperCount; ++index)
++    {
++        sleepers.emplace_back(
++            [&]()
++            {
++                if (mpcabi::test::waitForChange(ref, 0U, std::chrono::seconds{10}) == 1U)
++                {
++                    woken.fetch_add(1U, std::memory_order_acq_rel);
++                }
++            });
++    }
++    waitForSleepers(word, SleeperCount);
++    const auto start = std::chrono::steady_clock::now();
++    mpcabi::test::publish(ref, 1U);
++    for (std::thread& sleeper : sleepers)
++    {
++        sleeper.join();
++    }
++    EXPECT_EQ(woken.load(std::memory_order_acquire), SleeperCount);
++    EXPECT_TRUE((std::chrono::steady_clock::now() - start) < std::chrono::seconds{5});
++}
++
++TEST(WaitWord, EventcountUseLosesNoWakeups)
++{
++    constexpr std::uint32_t ConsumerCount = 4U;
++    constexpr std::uint32_t EventCount = 3000U;
++    mpcabi::thread::SharedWaitWord word{};
++    mpcabi::thread::initializeSharedWaitWord(word, 0U);
++    const std::string name = uniqueSyncName("mpcabi_ww_eventcount");
++    std::atomic<std::uint32_t> timeouts{0U};
++    std::atomic<std::uint32_t> finished{0U};
++    std::vector<std::thread> consumers{};
++    for (std::uint32_t index = 0U; index < ConsumerCount; ++index)
++    {
++        consumers.emplace_back(
++            [&]()
++            {
++                // A handle per thread behaves like a handle per process.
++                mpcabi::thread::SharedWaitWordRef own{word, name.c_str(), 2U};
++                for (;;)
++                {
++                    const std::uint32_t seen = own.value().load(std::memory_order_acquire);
++                    if (seen >= EventCount)
++                    {
++                        break;
++                    }
++                    if (!own.wait(seen, std::chrono::steady_clock::now() + std::chrono::seconds{10}))
++                    {
++                        timeouts.fetch_add(1U, std::memory_order_acq_rel);
++                        break;
++                    }
++                }
++                finished.fetch_add(1U, std::memory_order_acq_rel);
++            });
++    }
++    mpcabi::thread::SharedWaitWordRef producer{word, name.c_str(), 2U};
++    for (std::uint32_t index = 0U; index < EventCount; ++index)
++    {
++        producer.value().fetch_add(1U, std::memory_order_acq_rel);
++        producer.wakeAll();
++        if ((index % 64U) == 0U)
++        {
++            std::this_thread::yield();
++        }
++    }
++    for (std::thread& consumer : consumers)
++    {
++        consumer.join();
++    }
++    EXPECT_EQ(timeouts.load(std::memory_order_acquire), 0U);
++    EXPECT_EQ(finished.load(std::memory_order_acquire), ConsumerCount);
++}
++
++TEST(WaitWord, WakesAcrossProcesses)
++{
++    OwnedSyncBlock shared{uniqueSyncName("mpcabi_ww_process")};
++    mpcabi::test::ChildProcess child{MPCABI_TEST_SYNC_CHILD, {"wake", shared.name}};
++    EXPECT_EQ(mpcabi::test::waitForChange(shared.ready, 0U, std::chrono::seconds{20}), 1U);
++    std::this_thread::sleep_for(std::chrono::milliseconds{50});
++    mpcabi::test::publish(shared.go, 1U);
++    EXPECT_EQ(mpcabi::test::waitForChange(shared.done, 0U, std::chrono::seconds{20}), 1U);
++    const mpcabi::test::ProcessResult result = child.waitForExit(std::chrono::seconds{20});
++    EXPECT_TRUE(result.exited);
++    EXPECT_EQ(result.exitCode, 0);
++}
+ 
+ TEST(Thread, ProvidesStableDefaultThreadContext)
+ {
+-- 
+2.54.0.windows.1
+
