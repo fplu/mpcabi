@@ -1,138 +1,56 @@
-param(
-    [string]$SourceDir = ".",
-    [int]$StressRuns = 20,
-    [int]$CTestTimeoutSeconds = 180
-)
+#Requires -Version 7.3
+# Builds and tests mpcabi with the Windows workflow presets and checks the installed packages. Legs, by default static,
+# shared and mt:
+#   static, shared  msvc-debug-<leg> and msvc-release-<leg>, both installed into build/install-<leg>, then the package
+#                   consumer in Debug and Release, from C++ and from a C-only project, and examples/c_facade on its own
+#   mt              msvc-mt (library only, static, CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded), its consumer and the
+#                   example the same way, in Release
+#   other names     that workflow preset, for example clang-cl-debug, large-limits or msvc-tidy
+# Without cl on PATH, it loads the Visual Studio environment first.
+param([string[]]$Legs = @('static', 'shared', 'mt'))
 
-$ErrorActionPreference = "Stop"
-Set-StrictMode -Version Latest
+# pwsh -File passes "static,mt" as one string.
+$Legs = $Legs -split ','
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+Set-Location (Split-Path $PSScriptRoot)
+if (-not (Get-Command cl -ErrorAction Ignore)) {
+    . "$PSScriptRoot/ci/vs-env.ps1"
+}
 
-function Run([string]$Exe, [string[]]$CommandArgs) {
-    Write-Host ""
-    Write-Host ">>> $Exe $($CommandArgs -join ' ')" -ForegroundColor Cyan
-    & $Exe @CommandArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "Command failed with exit code ${LASTEXITCODE}: $Exe $($CommandArgs -join ' ')"
+foreach ($leg in $Legs) {
+    if ($leg -notin 'static', 'shared', 'mt') {
+        cmake --workflow --preset $leg --fresh
+        continue
     }
-}
-
-$SourceDir = (Resolve-Path $SourceDir).Path
-$BuildDir = Join-Path $SourceDir "build\windows-msvc"
-$InstallDir = Join-Path $SourceDir "build\windows-install"
-$ConsumerSrc = Join-Path $SourceDir "build\windows-consumer-src"
-$ConsumerBuild = Join-Path $SourceDir "build\windows-consumer-build"
-
-Write-Host "mpcabi Windows full validation" -ForegroundColor Green
-Write-Host "Source:      $SourceDir"
-Write-Host "Build:       $BuildDir"
-Write-Host "Install:     $InstallDir"
-Write-Host "Stress runs: $StressRuns"
-
-Run "cmake" @("--version")
-
-foreach ($p in @($BuildDir, $InstallDir, $ConsumerSrc, $ConsumerBuild)) {
-    if (Test-Path $p) {
-        Remove-Item -Recurse -Force $p
+    # @(...) keeps a single item an array.
+    $mt = $leg -eq 'mt'
+    $presets = @(if ($mt) { 'msvc-mt' } else { "msvc-debug-$leg"; "msvc-release-$leg" })
+    $configs = @(if ($mt) { 'Release' } else { 'Debug'; 'Release' })
+    $runtime = @(if ($mt) { '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' })
+    $prefix = "$PWD/build/install-$leg"
+    Remove-Item -Recurse -Force $prefix -ErrorAction Ignore
+    foreach ($preset in $presets) {
+        cmake --workflow --preset $preset --fresh
+        cmake --install "build/$preset" --prefix $prefix
     }
+    $cache = "build/$($presets[-1])/CMakeCache.txt"
+    $version = (Select-String -Path $cache -Pattern '^CMAKE_PROJECT_VERSION:STATIC=(.+)$').Matches[0].Groups[1].Value
+    $env:PATH = "$prefix/bin;$env:PATH"
+    foreach ($config in $configs) {
+        foreach ($mode in 'installed', 'c-only') {
+            $build = "build/consumer-$leg-$mode-$config"
+            # The C-only project enables no C++.
+            $cxx = @(if ($mode -ne 'c-only') { '-DCMAKE_CXX_COMPILER=cl' })
+            cmake -S tests/package_consumer -B $build -G Ninja --fresh -DCMAKE_C_COMPILER=cl @cxx `
+                "-DCMAKE_BUILD_TYPE=$config" "-DMPCABI_CONSUMER_MODE=$mode" "-DMPCABI_EXPECTED_VERSION=$version" `
+                "-DCMAKE_PREFIX_PATH=$prefix" @runtime
+            cmake --build $build
+            ctest --test-dir $build --output-on-failure
+        }
+    }
+    cmake -S examples/c_facade -B "build/c-facade-$leg" -G Ninja --fresh -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+        -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$prefix" @runtime
+    cmake --build "build/c-facade-$leg"
 }
-
-# Configure the Visual Studio multi-config build.
-Run "cmake" @(
-    "-S", $SourceDir,
-    "-B", $BuildDir,
-    "-G", "Visual Studio 17 2022",
-    "-A", "x64",
-    "-DMPCABI_BUILD_TESTS=ON",
-    "-DMPCABI_BUILD_EXAMPLES=ON",
-    "-DMPCABI_INSTALL=ON",
-    "-DMPCABI_FORCE_GTEST_SHIM=ON"
-)
-
-# Debug gate.
-Run "cmake" @("--build", $BuildDir, "--config", "Debug", "--parallel")
-Run "ctest" @(
-    "--test-dir", $BuildDir,
-    "-C", "Debug",
-    "--output-on-failure",
-    "--timeout", "$CTestTimeoutSeconds"
-)
-
-# Release gate.
-Run "cmake" @("--build", $BuildDir, "--config", "Release", "--parallel")
-Run "ctest" @(
-    "--test-dir", $BuildDir,
-    "-C", "Release",
-    "--output-on-failure",
-    "--timeout", "$CTestTimeoutSeconds"
-)
-
-# Repeated Release runs catch timing-sensitive IPC/shutdown bugs.
-for ($i = 1; $i -le $StressRuns; ++$i) {
-    Write-Host ""
-    Write-Host "=== Release stress pass $i / $StressRuns ===" -ForegroundColor Yellow
-    Run "ctest" @(
-        "--test-dir", $BuildDir,
-        "-C", "Release",
-        "--output-on-failure",
-        "--timeout", "$CTestTimeoutSeconds"
-    )
-}
-
-# Verify installation.
-Run "cmake" @(
-    "--install", $BuildDir,
-    "--config", "Release",
-    "--prefix", $InstallDir
-)
-
-# Verify that an independent installed-package consumer can find and link mpcabi.
-New-Item -ItemType Directory -Force -Path $ConsumerSrc | Out-Null
-
-@'
-cmake_minimum_required(VERSION 3.20)
-project(mpcabi_consumer LANGUAGES CXX)
-
-find_package(mpcabi 0.17.2 CONFIG REQUIRED)
-
-add_executable(mpcabi_consumer main.cpp)
-target_compile_features(mpcabi_consumer PRIVATE cxx_std_17)
-target_link_libraries(mpcabi_consumer PRIVATE mpcabi::rpc mpcabi::heap)
-'@ | Set-Content -Encoding UTF8 (Join-Path $ConsumerSrc "CMakeLists.txt")
-
-@'
-#include <mpcabi.hpp>
-
-int main()
-{
-    return 0;
-}
-'@ | Set-Content -Encoding UTF8 (Join-Path $ConsumerSrc "main.cpp")
-
-Run "cmake" @(
-    "-S", $ConsumerSrc,
-    "-B", $ConsumerBuild,
-    "-G", "Visual Studio 17 2022",
-    "-A", "x64",
-    "-DCMAKE_PREFIX_PATH=$InstallDir"
-)
-Run "cmake" @("--build", $ConsumerBuild, "--config", "Release", "--parallel")
-
-$ConsumerExe = Join-Path $ConsumerBuild "Release\mpcabi_consumer.exe"
-if (-not (Test-Path $ConsumerExe)) {
-    throw "Installed-package consumer executable was not produced: $ConsumerExe"
-}
-
-Write-Host ""
-Write-Host ">>> $ConsumerExe" -ForegroundColor Cyan
-& $ConsumerExe
-if ($LASTEXITCODE -ne 0) {
-    throw "Installed-package consumer failed with exit code $LASTEXITCODE"
-}
-
-Write-Host ""
-Write-Host "ALL WINDOWS VALIDATION GATES PASSED" -ForegroundColor Green
-Write-Host "Debug suite:        PASS"
-Write-Host "Release suite:      PASS"
-Write-Host "Release stress:     $StressRuns / $StressRuns PASS"
-Write-Host "Install package:    PASS"
-Write-Host "External consumer:  PASS"
+"mpcabi Windows legs passed: $($Legs -join ', ')"

@@ -2,17 +2,19 @@
 // SPDX-License-Identifier: MIT
 
 /// \file
-/// \brief Internal implementation helper. Not part of the public API.
+/// Byte copies of object and function-pointer representations.
 
 #pragma once
 
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <mpcabi/config.hpp>
 #include <type_traits>
 
 namespace mpcabi::detail
 {
+    MPCABI_BEGIN_NAMESPACE
 
     /// Copies a byte representation between already validated memory ranges.
     inline void copyBytes(void* const destination, const void* const source, const std::size_t bytes) noexcept
@@ -27,10 +29,8 @@ namespace mpcabi::detail
     }
 
     // NOLINTBEGIN(bugprone-multi-level-implicit-pointer-conversion, cppcoreguidelines-pro-type-reinterpret-cast)
-    /// Encodes a function-pointer representation into a fixed byte array.
-    ///
-    /// C++ does not expose a portable arithmetic representation for function pointers. This project stores the object
-    /// representation byte-for-byte and decodes it only inside the same process that registered the pointer.
+    /// Copies the representation of `function` into a byte array, since C++ has no portable integer form of a function
+    /// pointer. Decode the bytes only in the process that encoded them.
     template <typename TFunction, std::size_t TBytes>
     std::array<unsigned char, TBytes> encodeFunctionPointerBytes(TFunction function) noexcept
     {
@@ -56,14 +56,12 @@ namespace mpcabi::detail
 
     // NOLINTEND(bugprone-multi-level-implicit-pointer-conversion, cppcoreguidelines-pro-type-reinterpret-cast)
 
-    /// Returns a live object stored in raw aligned storage.
-    ///
-    /// The caller must have constructed TObject in the storage with placement new and must control the object's
-    /// lifetime.
+    /// Returns the TObject that the caller constructed in `storage` with placement new and whose lifetime it controls.
     template <typename TObject, typename TStorage>
     TObject& objectFromRawStorage(TStorage& storage) noexcept
     {
         return *reinterpret_cast<TObject*>(&storage);
     }
 
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::detail

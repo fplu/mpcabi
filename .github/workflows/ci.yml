@@ -2,77 +2,210 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# When release.yml calls this workflow, github.workflow is "release", so a push never cancels a release's run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 clang-tidy-19 ninja-build
+          uv tool install clang-format==18.1.8
+          uv tool install shellcheck-py
+          uv tool dir --bin >> "$GITHUB_PATH"
+      - name: Workflows, Dependabot and shell scripts
+        run: |
+          uvx check-jsonschema --builtin-schema vendor.github-workflows .github/workflows/*.yml
+          uvx check-jsonschema --builtin-schema vendor.dependabot .github/dependabot.yml
+          uvx --from actionlint-py actionlint
+          shellcheck scripts/*.sh scripts/ci/*.sh
+      - name: Version and public headers
+        run: |
+          cmake -P cmake/CheckVersion.cmake
+          scripts/ci/check-headers.sh
+      - name: check-format, check-tidy and test labels
+        run: |
+          cmake --workflow --preset lint-signal
+          cmake --workflow --preset lint-userfaultfd
+          scripts/ci/check-labels.sh build/lint-signal
+
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y doxygen ninja-build
+      - name: API reference and documentation tests
+        run: |
+          doxygen --version
+          cmake -S . -B build/docs -G Ninja -DMPCABI_BUILD_DOCS=ON
+          cmake --build build/docs --target mpcabi_docs mpcabi_doc_snippet_tests mpcabi_doc_c_snippet_tests
+          ctest --test-dir build/docs -L docs --output-on-failure
+      # The commands of docs/getting-started.md; each server runs in the background while its client calls it.
+      - name: Getting started
+        run: |
+          cmake -S . -B build/start -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/start
+          ./build/start/bin/mpcabi_minimal_server &
+          ./build/start/bin/mpcabi_minimal_client
+          ./build/start/bin/mpcabi_tutorial_server &
+          ./build/start/bin/mpcabi_tutorial_client
+          cmake --install build/start --prefix install/start
+          cmake -S examples/minimal -B build/minimal -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/install/start"
+          cmake --build build/minimal
+          ./build/minimal/mpcabi_minimal_server &
+          ./build/minimal/mpcabi_minimal_client
+      # The commands of the example READMEs, in the tree of getting started.
+      - name: Example READMEs
+        run: |
+          ./build/start/bin/mpcabi_vector_math_local_example
+          ./build/start/bin/mpcabi_vector_math_remote_server &
+          ./build/start/bin/mpcabi_vector_math_remote_client_example
+          ./build/start/bin/mpcabi_heap_proxy_peer owner &
+          ./build/start/bin/mpcabi_heap_proxy_peer proxy &
+          ./build/start/bin/mpcabi_heap_proxy_peer client
+          ./build/start/bin/mpcabi_c_facade_server mpcabi.c_facade &
+          ./build/start/bin/mpcabi_c_facade_client mpcabi.c_facade
+      - name: Upload the API reference
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-reference
+          path: build/docs/docs/api/html
+          if-no-files-found: error
+
   linux:
-    name: Linux ${{ matrix.compiler }} ${{ matrix.build_type }} ${{ matrix.backend }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        compiler: [gcc, clang]
-        build_type: [Debug, Release]
-        backend: [signal]
+        leg: [gcc-debug-userfaultfd, gcc-debug-signal, gcc-release-userfaultfd, gcc-release-signal,
+              clang-debug-userfaultfd, clang-debug-signal, clang-release-userfaultfd, clang-release-signal,
+              shared-gcc-debug-userfaultfd, shared-clang-release-signal, pi, small-limits, gtest, coverage,
+              asan-ubsan-userfaultfd, asan-ubsan-signal, tsan, library, subproject, minimum-cmake]
+    env:
+      LEG: ${{ matrix.leg }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Select compiler
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - name: Install packages
         run: |
-          if [ "${{ matrix.compiler }}" = gcc ]; then
-            echo CC=gcc >> "$GITHUB_ENV"
-            echo CXX=g++ >> "$GITHUB_ENV"
-          else
-            echo CC=clang >> "$GITHUB_ENV"
-            echo CXX=clang++ >> "$GITHUB_ENV"
-          fi
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DMPCABI_FORCE_GTEST_SHIM=ON -DMPCABI_LINUX_FAULT_BACKEND=${{ matrix.backend }} -DMPCABI_BUILD_TESTS=ON -DMPCABI_BUILD_EXAMPLES=ON -DMPCABI_INSTALL=ON
-      - name: Build
-        run: cmake --build build --parallel 2
-      - name: Test
-        run: ctest --test-dir build --output-on-failure --timeout 120
-      - name: RPC constrained native stack regression
-        if: matrix.compiler == 'gcc' && matrix.build_type == 'Release'
-        shell: bash
+          sudo apt-get update
+          sudo apt-get install -y g++-13 clang-18 libgtest-dev ninja-build pkgconf
+      - name: Environment
         run: |
-          ulimit -s 1024
-          ctest --test-dir build --output-on-failure --timeout 120 -R '^mpcabi_rpc_tests$'
-      - name: Install
-        run: cmake --install build --prefix "$PWD/install"
-
-  linux-userfaultfd-build:
-    name: Linux userfaultfd build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMPCABI_FORCE_GTEST_SHIM=ON -DMPCABI_LINUX_FAULT_BACKEND=userfaultfd -DMPCABI_BUILD_TESTS=ON -DMPCABI_BUILD_EXAMPLES=ON
-      - run: cmake --build build --parallel 2
-      - run: ctest --test-dir build --output-on-failure --timeout 120
-
-  sanitizers:
-    name: Linux sanitizers
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure ASan+UBSan
-        env:
-          CXXFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer
-          LDFLAGS: -fsanitize=address,undefined
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DMPCABI_FORCE_GTEST_SHIM=ON -DMPCABI_LINUX_FAULT_BACKEND=signal -DMPCABI_BUILD_TESTS=ON -DMPCABI_BUILD_EXAMPLES=ON
-      - name: Build
-        run: cmake --build build --parallel 2
+          g++-13 --version | head -n 1
+          clang++-18 --version | head -n 1
+          uname -r
+          sysctl vm.unprivileged_userfaultfd
       - name: Test
-        env:
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: ctest --test-dir build --output-on-failure --timeout 120
+        run: scripts/run-linux-full-tests.sh "$LEG"
+      - name: Upload the library archive
+        if: matrix.leg == 'library'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-library-archive
+          path: build/package/*.tar.gz
+          if-no-files-found: error
+      - name: Heap and multiprocess tests with vm.unprivileged_userfaultfd=1
+        if: endsWith(matrix.leg, 'userfaultfd')
+        run: |
+          sudo sysctl -w vm.unprivileged_userfaultfd=1
+          scripts/ci/uffd-rerun.sh "$LEG"
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.leg }}-logs
+          path: build/*/Testing/Temporary/LastTest*.log
+          if-no-files-found: ignore
+
+  old-glibc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: rockylinux:8
+      options: --shm-size=1g
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        run: bash scripts/ci/old-glibc.sh
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: old-glibc-logs
+          path: build/*/Testing/Temporary/LastTest*.log
+          if-no-files-found: ignore
 
   windows:
-    name: Windows MSVC
     runs-on: windows-2022
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [static, shared, mt, clang-cl-debug, large-limits, msvc-tidy]
+    env:
+      LEG: ${{ matrix.leg }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Full MSVC validation
-        shell: powershell
-        run: ./scripts/run-windows-full-tests.ps1 -SourceDir . -StressRuns 10 -CTestTimeoutSeconds 180
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - name: Environment
+        run: cmd /c ver
+      - name: Test
+        run: ./scripts/run-windows-full-tests.ps1 -Legs $env:LEG
+      # The commands of docs/getting-started.md; each server runs as a background job while its client calls it.
+      - name: Getting started
+        if: matrix.leg == 'static'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cmake -S . -B build/start -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/start
+          ./build/start/bin/mpcabi_minimal_server &
+          ./build/start/bin/mpcabi_minimal_client
+          ./build/start/bin/mpcabi_tutorial_server &
+          ./build/start/bin/mpcabi_tutorial_client
+          cmake --install build/start --prefix install/start
+          cmake -S examples/minimal -B build/minimal -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/install/start"
+          cmake --build build/minimal
+          ./build/minimal/mpcabi_minimal_server &
+          ./build/minimal/mpcabi_minimal_client
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.leg }}-logs
+          path: build/*/Testing/Temporary/LastTest*.log
+          if-no-files-found: ignore

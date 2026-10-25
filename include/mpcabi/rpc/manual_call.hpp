@@ -2,208 +2,368 @@
 // SPDX-License-Identifier: MIT
 
 /// \file
-/// \brief Declares the public mpcabi API from manual_call.hpp.
+/// Calls whose arguments the caller writes itself: ManualCall, Client::getManual() and its ManualFunction, and the
+/// server-side readers currentStackPointer() and currentCString().
 
 #pragma once
 
-#include <array>
 #include <cstddef>
-#include <initializer_list>
-#include <mpcabi/rpc/detail/fixed_string.hpp>
+#include <cstring>
+#include <memory>
+#include <mpcabi/config.hpp>
+#include <mpcabi/rpc/callback.hpp>
+#include <mpcabi/rpc/client.hpp>
+#include <mpcabi/rpc/detail/api.hpp>
+#include <mpcabi/rpc/detail/client_core.hpp>
+#include <mpcabi/rpc/detail/errors.hpp>
+#include <mpcabi/rpc/detail/fingerprint.hpp>
+#include <mpcabi/rpc/detail/stack.hpp>
+#include <mpcabi/rpc/detail/trampolines.hpp>
 #include <mpcabi/rpc/error.hpp>
-#include <mpcabi/rpc/function_traits.hpp>
-#include <mpcabi/rpc/runtime.hpp>
-#include <mpcabi/rpc/stack.hpp>
 #include <mpcabi/rpc/traits.hpp>
+#include <string>
 #include <type_traits>
 #include <utility>
 
-namespace mpcabi
+namespace mpcabi::rpc
 {
+    MPCABI_BEGIN_NAMESPACE
 
-    /// Returns a pointer to data addressed inside the currently dispatched RPC argument stack.
-    template <typename TType>
-    TType* currentStackPointer(const RemoteStackAddress<TType> address)
-    {
-        Runtime* const runtime = Runtime::current();
-        if (runtime == nullptr)
-        {
-            throw StackError{"no current RPC runtime"};
-        }
-        return runtime->currentStackPointer(address);
-    }
-
-    /// Owns one manual low-level call frame until it is invoked or discarded.
-    template <typename TReturn>
+    /// One call of a server function whose arguments the caller writes: push data into the call's stack, then pass
+    /// the addresses the pushes returned, and other values, to invoke(). The server function takes them as its
+    /// parameters and reads the data with currentStackPointer() or currentCString().
+    /// \par Thread safety
+    /// Only the thread that constructed it may use it.
+    /// \par Lifetime
+    /// It keeps no Client open: once the Client is closed, invoke() fails with TransportError (Closed).
+    /// \snippet test_rpc_snippets.cpp manual
+    template <typename TResult>
     class ManualCall final
     {
       public:
-        /// Creates a manual call bound to one runtime and function name.
-        ManualCall(Runtime& runtime, const char* const functionName)
-            : runtime_{runtime}, functionName_{}, arguments_{runtime.stackBytes()}, writer_{arguments_, &runtime},
-              checkpoint_{arguments_.checkpoint()}
-        {
-            detail::copyCheckedCString(functionName_, functionName, "invalid manual call function name",
-                                       "manual call function name is too long");
-        }
+        /// A call of the server function `name` on the connection of `client`.
+        /// \param client an open Client
+        /// \param name shorter than MPCABI_MAX_FUNCTION_NAME_BYTES; kept by pointer, so it must outlive the ManualCall
+        /// \throws RpcError (InvalidName) for a null or too long name
+        /// \throws TransportError (Closed) for an empty or closed Client
+        ManualCall(Client& client, const char* const name) : ManualCall{client.core_, name} {}
 
         ManualCall(const ManualCall&) = delete;
         ManualCall& operator=(const ManualCall&) = delete;
+        ManualCall(ManualCall&&) = delete;
+        ManualCall& operator=(ManualCall&&) = delete;
 
-        /// Pushes one value to the outgoing stack and returns its remote stack address.
-        template <typename TType>
-        RemoteStackAddress<TType> push(const TType& value)
+        /// CallWriter::push(): copies `value` into the data of the call's stack.
+        template <typename T>
+        RemoteStackAddress<T> push(const T& value)
         {
-            return writer_.push(value);
+            return detail::translateErrors([&] { return writer_.push(value); });
         }
 
-        /// Pushes contiguous values to the outgoing stack and returns their remote stack address.
-        template <typename TType>
-        RemoteStackAddress<TType> push(const TType* const values, const std::size_t count)
+        /// CallWriter::pushArray().
+        template <typename T>
+        RemoteStackAddress<T> pushArray(const T* const values, const std::size_t count)
         {
-            return writer_.push(values, count);
+            return detail::translateErrors([&] { return writer_.pushArray(values, count); });
         }
 
-        /// Allocates contiguous outgoing stack storage without copying caller bytes into the request.
-        template <typename TType>
-        RemoteStackAddress<TType> pushUninitialized(const std::size_t count)
+        /// Copies `text` with its terminator into the data of the call's stack, for currentCString().
+        /// \throws StackError (InvalidArgument) for a null `text`
+        /// \throws StackError (Exhausted) when the stack has no room
+        RemoteStackAddress<char> pushCString(const char* const text)
         {
-            return writer_.pushUninitialized<TType>(count);
+            return detail::translateErrors(
+                [&]
+                {
+                    if (text == nullptr)
+                    {
+                        throw StackError{LastErrorCode::InvalidArgument, "pushCString() got a null string"};
+                    }
+                    return writer_.pushArray(text, std::strlen(text) + 1U);
+                });
         }
 
-        /// Pushes a contiguous container to the outgoing stack and returns its remote stack address.
+        /// Reserves `count` elements in the data of the call's stack for the server function to fill; once the call
+        /// succeeded, they are copied to `destination`.
+        /// \param destination room for `count` elements; may be null when `count` is 0
+        /// \param count elements
+        /// \throws StackError (InvalidArgument) for a null `destination` and a `count` above 0
+        /// \throws StackError (Exhausted) when the stack has no room, or beyond 16 copy-backs
+        template <typename T>
+        RemoteStackAddress<T> pushOutput(T* const destination, const std::size_t count)
+        {
+            return detail::translateErrors(
+                [&]
+                {
+                    const RemoteStackAddress<T> address = writer_.pushUninitialized<T>(count);
+                    writer_.copyBackOnReturn(destination, address);
+                    return address;
+                });
+        }
+
+        /// CallWriter::pushUninitialized().
+        template <typename T>
+        RemoteStackAddress<T> pushUninitialized(const std::size_t count)
+        {
+            return detail::translateErrors([&] { return writer_.pushUninitialized<T>(count); });
+        }
+
+        /// CallWriter::pushContainer().
         template <typename TContainer>
         auto pushContainer(const TContainer& container)
-            -> RemoteStackAddress<typename std::remove_const<typename TContainer::value_type>::type>
         {
-            return writer_.pushContainer(container);
+            return detail::translateErrors([&] { return writer_.pushContainer(container); });
         }
 
-        /// Pushes an iterator range to the outgoing stack and returns its remote stack address.
+        /// CallWriter::pushRange().
         template <typename TIterator>
-        auto pushRange(TIterator first, TIterator last)
-            -> RemoteStackAddress<typename std::remove_cv<typename std::iterator_traits<TIterator>::value_type>::type>
+        auto pushRange(const TIterator& first, const TIterator& last)
         {
-            return writer_.pushRange(first, last);
+            return detail::translateErrors([&] { return writer_.pushRange(first, last); });
         }
 
-        /// Returns a mutable pointer to data already pushed to the local outgoing stack.
-        template <typename TType>
-        TType* pointer(const RemoteStackAddress<TType> address)
+        /// CallWriter::pointer(): the pushed data at `address`.
+        template <typename T>
+        T* pointer(const RemoteStackAddress<T> address)
         {
-            return writer_.pointer(address);
+            return detail::translateErrors([&] { return writer_.pointer(address); });
         }
 
-        /// Gives direct access to the writer used by higher-level traits.
+        /// The writer of the call's stack, for IpcTypeTraits adapters.
         CallWriter& writer() noexcept
         {
             return writer_;
         }
 
-        /// Non-throwing form of resolveCallback().
-        template <typename TCallback>
-        bool tryResolveCallback(TCallback localFunction, TCallback& remoteFunction) const noexcept
+        /// CallWriter::resolveCallback().
+        template <typename T>
+        [[nodiscard]] T resolveCallback(const T localFunction) const
+        {
+            return detail::translateErrors([&] { return writer_.resolveCallback(localFunction); });
+        }
+
+        /// CallWriter::tryResolveCallback().
+        template <typename T>
+        [[nodiscard]] bool tryResolveCallback(const T localFunction, T& remoteFunction) const noexcept
         {
             return writer_.tryResolveCallback(localFunction, remoteFunction);
         }
 
-        /// Resolves a registered local callback/function pointer to its peer-local function pointer.
-        template <typename TCallback>
-        TCallback resolveCallback(TCallback localFunction) const
+        /// Calls the server function with `arguments`, written after the pushed data the way IpcTypeTraits says, and
+        /// with the signature fingerprint of TResult (*)(decayed argument types). Then it applies the copy-backs and
+        /// reads the result. Whatever the outcome, the stack and its copy-backs are empty afterwards, so the next
+        /// invoke() needs pushes of its own.
+        /// \return the result of the server function
+        /// \throws what a call through a pointer of Client::get() throws, and what the IpcTypeTraits of the arguments
+        /// and the result throw
+        /// \par Blocking
+        /// Until the server function returned, without timeout; a thread's first call also sets up its link.
+        template <typename... TArguments, typename TReturned = TResult,
+                  std::enable_if_t<!std::is_void_v<TReturned>, int> = 0>
+        [[nodiscard]] TResult invoke(const TArguments&... arguments)
         {
-            return writer_.resolveCallback(localFunction);
+            return run<std::decay_t<TArguments>...>(arguments...);
         }
 
-        /// Serializes explicit wire arguments, performs the remote call, then restores the local stack cursor.
-        template <typename... TWireArgs>
-        TReturn invoke(const TWireArgs&... wireArgs)
+        /// invoke() of a server function without result.
+        template <typename... TArguments, typename TReturned = TResult,
+                  std::enable_if_t<std::is_void_v<TReturned>, int> = 0>
+        void invoke(const TArguments&... arguments)
         {
-            const typename SharedStack::Checkpoint restorePoint = checkpoint_;
-            detail::RuntimeContextGuard runtimeGuard{runtime_};
+            run<std::decay_t<TArguments>...>(arguments...);
+        }
+
+      private:
+        template <typename, typename>
+        friend class ManualFunction;
+
+        ManualCall(std::shared_ptr<detail::ClientCore> core, const char* const name)
+            : target_{detail::manualTarget(std::move(core), name)},
+              lease_{detail::acquireCallStacks(*target_.connection)},
+              writer_{lease_.stacks().arguments, target_.context}
+        {
+        }
+
+        template <typename... TWire>
+        TResult run(const TWire&... arguments)
+        {
+            detail::CallStacks& stacks = lease_.stacks();
             try
             {
-                static_cast<void>(std::initializer_list<int>{(writeArgument<TWireArgs>(writer_, wireArgs), 0)...});
-                if constexpr (std::is_void<TReturn>::value)
+                (writeArgument<TWire>(writer_, arguments), ...);
+                const detail::RequestHead head{detail::MessageKind::FunctionCall,
+                                               target_.name,
+                                               nullptr,
+                                               0U,
+                                               detail::fingerprint<TResult (*)(TWire...)>(),
+                                               nullptr,
+                                               0U,
+                                               (writer_.copyBackCount() != 0U) ? detail::MessageCopyBack : 0U};
+                detail::call(*target_.connection, head, stacks.arguments, stacks);
+                writer_.applyCopyBacks(stacks.returnedArguments);
+                reset();
+                if constexpr (std::is_void_v<TResult>)
                 {
-                    runtime_.callFunction<void>(functionName_.data(), arguments_, writer_);
-                    arguments_.restore(restorePoint);
                     return;
                 }
                 else
                 {
-                    const TReturn value = runtime_.callFunction<TReturn>(functionName_.data(), arguments_, writer_);
-                    arguments_.restore(restorePoint);
-                    return value;
+                    CallReader reader{stacks.result, target_.context};
+                    return readArgument<TResult>(reader);
                 }
             }
             catch (...)
             {
-                arguments_.restore(restorePoint);
-                throw;
+                reset();
+                detail::rethrowAsRpcError();
             }
         }
 
-      private:
-        /// Runtime used to send the call.
-        Runtime& runtime_;
+        void reset() noexcept
+        {
+            lease_.stacks().arguments.clear();
+            writer_.clearCopyBacks();
+        }
 
-        /// Bound function name.
-        std::array<char, MaxFunctionNameBytes> functionName_;
-
-        /// Outgoing argument stack.
-        SharedStack arguments_;
-
-        /// Writer used to serialize stack values and wire arguments.
+        detail::TrampolineTarget target_;
+        detail::CallStacksLease lease_;
         CallWriter writer_;
-
-        /// Stack position restored after every invoke.
-        SharedStack::Checkpoint checkpoint_;
     };
 
-    /// Callable low-level remote function with user-controlled argument serialization.
-    template <typename TFunction, typename TEncoder>
-    class ManualRemoteFunction;
+    /// What Client::getManual() returns: a function that runs its encoder with a new ManualCall for each call.
+    template <typename T, typename TEncoder>
+    class ManualFunction;
 
-    template <typename TReturn, typename... TArgs, typename TEncoder>
-    class ManualRemoteFunction<TReturn (*)(TArgs...), TEncoder> final
+    /// A ManualFunction whose failed calls throw.
+    /// \par Thread safety
+    /// Any thread may call it, also at once, when the encoder allows that.
+    /// \par Lifetime
+    /// It holds no reference to its Client.
+    template <typename TResult, typename... TParameters, typename TEncoder>
+    class ManualFunction<TResult (*)(TParameters...), TEncoder> final
     {
       public:
-        /// Creates a callable manual remote function.
-        ManualRemoteFunction(Runtime& runtime, const char* const functionName, TEncoder encoder)
-            : runtime_{&runtime}, functionName_{}, encoder_{std::move(encoder)}
+        /// Runs `encoder(call, parameters...)` with a new ManualCall<TResult> `call` and returns what it returns.
+        /// \throws TransportError (Closed) once the Client is closed or gone, what ManualCall throws, and what the
+        /// encoder throws
+        TResult operator()(TParameters... parameters) const
         {
-            detail::copyCheckedCString(functionName_, functionName, "invalid manual remote function name",
-                                       "manual remote function name is too long");
-        }
-
-        /// Invokes the encoder with a manual-call handle followed by the public call arguments.
-        TReturn operator()(TArgs... args)
-        {
-            if (runtime_ == nullptr)
-            {
-                throw RpcError{"manual remote function is not bound"};
-            }
-            ManualCall<TReturn> call{*runtime_, functionName_.data()};
-            if constexpr (std::is_void<TReturn>::value)
-            {
-                encoder_(call, args...);
-                return;
-            }
-            else
-            {
-                return encoder_(call, args...);
-            }
+            ManualCall<TResult> call{core_.lock(), name_};
+            return encoder_(call, parameters...);
         }
 
       private:
-        /// Runtime used to send calls.
-        Runtime* runtime_;
+        friend class Client;
 
-        /// Bound function name.
-        std::array<char, MaxFunctionNameBytes> functionName_;
+        ManualFunction(std::weak_ptr<detail::ClientCore> core, const char* const name, TEncoder encoder)
+            : core_{std::move(core)}, name_{name}, encoder_{std::move(encoder)}
+        {
+        }
 
-        /// User-provided serializer/invoker.
+        std::weak_ptr<detail::ClientCore> core_;
+
+        /// Interned in the core, which outlives every use of it.
+        const char* name_;
+
         TEncoder encoder_;
     };
 
-} // namespace mpcabi
+    /// A ManualFunction whose failed calls record the failure as the last error and return
+    /// CallbackPolicy<TResult (*)(TParameters...) noexcept>::onFailure().
+    /// \par Thread safety
+    /// Any thread may call it, also at once, when the encoder allows that.
+    /// \par Lifetime
+    /// It holds no reference to its Client: once the Client is closed or gone, a call fails with Closed.
+    template <typename TResult, typename... TParameters, typename TEncoder>
+    class ManualFunction<TResult (*)(TParameters...) noexcept, TEncoder> final
+    {
+      public:
+        /// Runs `encoder(call, parameters...)` with a new ManualCall<TResult> `call` and returns what it returns.
+        TResult operator()(TParameters... parameters) const noexcept
+        {
+            try
+            {
+                ManualCall<TResult> call{core_.lock(), name_};
+                return encoder_(call, parameters...);
+            }
+            catch (...)
+            {
+                return detail::failureResult<TResult (*)(TParameters...) noexcept>(detail::recordFailure());
+            }
+        }
+
+      private:
+        friend class Client;
+
+        ManualFunction(std::weak_ptr<detail::ClientCore> core, const char* const name, TEncoder encoder)
+            : core_{std::move(core)}, name_{name}, encoder_{std::move(encoder)}
+        {
+        }
+
+        std::weak_ptr<detail::ClientCore> core_;
+
+        /// Interned in the core, which outlives every use of it.
+        const char* name_;
+
+        TEncoder encoder_;
+    };
+
+    template <typename T, typename TEncoder>
+    ManualFunction<T, TEncoder> Client::getManual(const char* const name, TEncoder encoder)
+    {
+        static_assert(detail::IsFunctionPointer<T>, "getManual<T>() takes a function pointer type");
+        const char* const interned = detail::internFunctionName(core_.get(), name);
+        return ManualFunction<T, TEncoder>{core_, interned, std::move(encoder)};
+    }
+
+    /// Inside a server function: the data at `address` in the arguments of its call, where the caller pushed it
+    /// (ManualCall::push() and the other push forms). The server function may change it; a copy-back carries the
+    /// change to the caller.
+    /// \return a pointer valid until the server function returns
+    /// \throws StackError (RuntimeError) outside a server function
+    /// \throws StackError (InvalidArgument) when `address` lies outside the data of the call or is misaligned for T
+    /// \par Trust
+    /// The data is as the caller wrote it ("SECURITY.md, Trust model").
+    template <typename T>
+    T* currentStackPointer(const RemoteStackAddress<T> address)
+    {
+        return detail::translateErrors(
+            [address]
+            {
+                detail::SharedStack* const arguments = detail::currentArguments();
+                if (arguments == nullptr)
+                {
+                    throw StackError{LastErrorCode::RuntimeError,
+                                     "currentStackPointer() runs outside a server function"};
+                }
+                return arguments->unsafePointer<T>(detail::StackOffset{address.offset()}, address.count());
+            });
+    }
+
+    /// currentStackPointer() of a C string that ManualCall::pushCString() pushed.
+    /// \return the string, whose last element is its terminator
+    /// \throws StackError (InvalidArgument) when `address` has no element or its last one is not '\0', and what
+    /// currentStackPointer() throws
+    /// \snippet test_rpc_snippets.cpp manual server
+    inline const char* currentCString(const RemoteStackAddress<char> address)
+    {
+        return detail::translateErrors(
+            [address]
+            {
+                if (address.count() == 0U)
+                {
+                    throw StackError{LastErrorCode::InvalidArgument, "currentCString() got an address of 0 bytes"};
+                }
+                const char* const text = currentStackPointer(address);
+                if (text[address.count() - 1U] != '\0')
+                {
+                    throw StackError{LastErrorCode::InvalidArgument,
+                                     "the string of " + std::to_string(address.count()) + " bytes at offset " +
+                                         std::to_string(address.offset()) + " does not end with its terminator"};
+                }
+                return text;
+            });
+    }
+
+    MPCABI_END_NAMESPACE
+} // namespace mpcabi::rpc

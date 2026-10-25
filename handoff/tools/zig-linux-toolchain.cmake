@@ -1,8 +1,0 @@
-set(CMAKE_SYSTEM_NAME Linux)
-set(CMAKE_SYSTEM_PROCESSOR x86_64)
-set(CMAKE_C_COMPILER "C:/Users/PLUMER~1/AppData/Local/Temp/claude/c--Users-Plumerault-Downloads-mpcabi-0-17-2-synchronization-audited-full-r7-mpcabi-0-17-2/09253326-f3d0-4e5a-b033-761c22d97a9c/scratchpad/linux-xc/zig-cc.cmd")
-set(CMAKE_CXX_COMPILER "C:/Users/PLUMER~1/AppData/Local/Temp/claude/c--Users-Plumerault-Downloads-mpcabi-0-17-2-synchronization-audited-full-r7-mpcabi-0-17-2/09253326-f3d0-4e5a-b033-761c22d97a9c/scratchpad/linux-xc/zig-cxx.cmd")
-set(CMAKE_AR "C:/Users/PLUMER~1/AppData/Local/Temp/claude/c--Users-Plumerault-Downloads-mpcabi-0-17-2-synchronization-audited-full-r7-mpcabi-0-17-2/09253326-f3d0-4e5a-b033-761c22d97a9c/scratchpad/linux-xc/zig-ar.cmd" CACHE FILEPATH "" FORCE)
-set(CMAKE_RANLIB "C:/Users/PLUMER~1/AppData/Local/Temp/claude/c--Users-Plumerault-Downloads-mpcabi-0-17-2-synchronization-audited-full-r7-mpcabi-0-17-2/09253326-f3d0-4e5a-b033-761c22d97a9c/scratchpad/linux-xc/zig-ranlib.cmd" CACHE FILEPATH "" FORCE)
-set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
-set(CMAKE_LINK_DEPENDS_USE_LINKER FALSE)

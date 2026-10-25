@@ -1,6 +1,8 @@
+# DeprecatedOrUnsafeBufferHandling asks C11 code for the Annex K functions (fprintf_s, memcpy_s), which glibc lacks.
 Checks: >-
   clang-diagnostic-*,
   clang-analyzer-*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
   bugprone-*,
   -bugprone-easily-swappable-parameters,
   -bugprone-exception-escape,
@@ -9,4 +11,5 @@ Checks: >-
   -performance-enum-size,
   portability-*
 WarningsAsErrors: '*'
-HeaderFilterRegex: '.*'
+HeaderFilterRegex: '[/\](include|src|tests|examples|benchmarks)[/\]'
+ExcludeHeaderFilterRegex: '[/\]tests[/\]gtest_shim[/\]'

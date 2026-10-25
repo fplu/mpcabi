@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 /// \file
-/// \brief Advanced thread/synchronization support API used by mpcabi.
+/// The thread layer that mpcabi builds on: the headers of mpcabi/thread.
 
 #pragma once
 
-#include <mpcabi/thread/context.hpp>
-#include <mpcabi/thread/event.hpp>
+#include <mpcabi/thread/error.hpp>
 #include <mpcabi/thread/local_mutex.hpp>
-#include <mpcabi/thread/shared_sync.hpp>
+#include <mpcabi/thread/peer_wait.hpp>
+#include <mpcabi/thread/shared_mutex.hpp>
+#include <mpcabi/thread/wait_word.hpp>

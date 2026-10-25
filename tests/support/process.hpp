@@ -27,6 +27,10 @@ namespace mpcabi::test
         /// Starts a child process with the supplied executable and arguments.
         ChildProcess(std::string_view executable, const std::vector<std::string>& arguments);
 
+        /// Starts a child process whose standard output goes to the file `outputPath`, created or truncated.
+        ChildProcess(std::string_view executable, const std::vector<std::string>& arguments,
+                     const std::string& outputPath);
+
         /// Starts a child process with an inline string-view argument list.
         ChildProcess(std::string_view executable, std::initializer_list<std::string_view> arguments);
 
@@ -36,10 +40,8 @@ namespace mpcabi::test
         ChildProcess(const ChildProcess&) = delete;
         ChildProcess& operator=(const ChildProcess&) = delete;
 
-        /// Moves a child process handle.
         ChildProcess(ChildProcess&& other) noexcept;
 
-        /// Move-assigns a child process handle.
         ChildProcess& operator=(ChildProcess&& other) noexcept;
 
         /// Waits for process completion until the timeout expires.
@@ -47,6 +49,15 @@ namespace mpcabi::test
 
         /// Requests process termination.
         void terminate() noexcept;
+
+        /// Kills the process at once (SIGKILL, TerminateProcess) without waiting for it or reaping it, so a dead
+        /// child stays a zombie until waitForExit().
+        void kill() noexcept;
+
+#if !defined(_WIN32)
+        /// Sends the signal `number` to the process unless it was reaped, without waiting.
+        void sendSignal(int number) noexcept;
+#endif
 
       private:
         /// Releases native state without terminating.

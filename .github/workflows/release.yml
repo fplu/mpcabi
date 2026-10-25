@@ -1,0 +1,87 @@
+name: release
+
+# A tag vX.Y.Z publishes a GitHub release; a manual run builds the same assets and uploads them as an artifact only.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag, version and CHANGELOG agree
+        run: cmake "-DMPCABI_RELEASE_TAG=$TAG" -P cmake/CheckVersion.cmake
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  windows-zip:
+    needs: ci
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Debug and Release, package both
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./scripts/ci/vs-env.ps1
+          foreach ($config in 'Debug', 'Release') {
+            cmake -S . -B "build/zip-$config" -G Ninja -DCMAKE_CXX_COMPILER=cl "-DCMAKE_BUILD_TYPE=$config" `
+              -DMPCABI_BUILD_TESTS=OFF -DMPCABI_BUILD_EXAMPLES=OFF
+            cmake --build "build/zip-$config"
+          }
+          $root = (Get-Location).Path.Replace('\', '/')
+          cpack -G ZIP --config build/zip-Release/CPackConfig.cmake -B dist `
+            -D "CPACK_INSTALL_CMAKE_PROJECTS=$root/build/zip-Debug;mpcabi;ALL;/;$root/build/zip-Release;mpcabi;ALL;/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-zip
+          path: dist/*.zip
+
+  publish:
+    needs: windows-zip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-zip
+          path: dist
+      - name: Source tarball and checksums
+        run: |
+          version=$(sed -n 's/^#define MPCABI_VERSION_STRING "\(.*\)"$/\1/p' include/mpcabi/version.hpp)
+          git archive --format=tar.gz --prefix="mpcabi-$version/" -o "dist/mpcabi-$version.tar.gz" HEAD
+          cd dist && sha256sum -- * > SHA256SUMS
+      - name: Upload the assets
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        run: |
+          awk -v heading="## [${TAG#v}]" 'index($0, heading) == 1 { found = 1; next } /^## / { found = 0 } found' \
+            CHANGELOG.md > notes.md
+          gh release create "$TAG" --verify-tag --title "mpcabi ${TAG#v}" --notes-file notes.md dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}

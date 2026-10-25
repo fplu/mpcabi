@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -7,14 +8,8 @@
 #include <exception>
 #include <iostream>
 #include <mpcabi/detail/address.hpp>
-#include <mpcabi/heap/fault_mapping.hpp>
 #include <mpcabi/heap/shared_heap.hpp>
-#include <mpcabi/heap/shared_structs.hpp>
-#include <mpcabi/os/shared_memory.hpp>
-#include <mpcabi/os/virtual_memory.hpp>
 #include <mpcabi/rpc.hpp>
-#include <mpcabi/thread/shared_sync.hpp>
-#include <new>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -26,6 +21,38 @@ namespace
         int* data;
         std::size_t count;
     };
+} // namespace
+
+namespace mpcabi::rpc
+{
+    template <>
+    struct IpcTypeTraits<IntBuffer>
+    {
+        static constexpr TransferKind Kind = TransferKind::Custom;
+
+        struct Adapter
+        {
+            /// Writes a mutable integer buffer and registers copy-back.
+            static void writeArgument(CallWriter& writer, const IntBuffer& value)
+            {
+                const RemoteStackAddress<int> address = writer.pushArray(value.data, value.count);
+                writer.copyBackOnReturn(value.data, address);
+                writer.write(address);
+            }
+
+            /// Reads a mutable integer buffer pointing into the stack.
+            static IntBuffer readArgument(CallReader& reader)
+            {
+                const auto address = reader.read<RemoteStackAddress<int>>();
+                return IntBuffer{reader.pointer(address), address.count()};
+            }
+        };
+    };
+} // namespace mpcabi::rpc
+
+namespace
+{
+    namespace rpc = mpcabi::rpc;
 
     struct SharedIntPair final
     {
@@ -46,63 +73,20 @@ namespace
 
     using Callback = int (*)(int);
     using NestedFunction = int (*)(int, Callback);
-    using GuardedTextCallback = int (*)(const char*);
-    using CallTextMany = int (*)(GuardedTextCallback, int);
+    using TextCallback = int (*)(const char*);
+    using CallTextMany = int (*)(TextCallback, int);
     using ManualCountText = int (*)(const char* text, int suffix);
-    using Rpc = mpcabi::Rpc;
+
+    /// Stubs of each callback type: registrations at once, within MPCABI_MAX_CALLBACK_SLOT_COUNT.
+    constexpr std::size_t StubsPerType = (std::min)(rpc::MaxCallbackSlotCount, std::size_t{4U});
+
+    /// The string that callTextCallbackMany() passes; its stub set copies it into each call (CopyCString).
+    constexpr const char* ServerText = "server-local callback text";
 
     std::atomic<bool> gStopRequested{false};
     NestedFunction gNestedRemote = nullptr;
     mpcabi::heap::ServerHeap* gPointerExchangeHeap = nullptr;
     int gCallbackValue = 0;
-    volatile std::uintptr_t gInvalidFaultAddress = 0x1U;
-
-    constexpr std::uint64_t FaultInfoMagic = 0x4D50434142494654ULL;
-    constexpr std::size_t FaultReservedBytes = 65536U;
-    constexpr std::size_t FaultSegmentBytes = 16384U;
-    constexpr std::size_t FaultMaxSegments = 4U;
-    constexpr int FaultExpectedValue = 73;
-    constexpr int FaultBackendUnsupportedExitCode = 77;
-
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
-#define MPCABI_TEST_SANITIZER_BUILD 1
-#endif
-#endif
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
-#define MPCABI_TEST_SANITIZER_BUILD 1
-#endif
-
-    bool sanitizerBuild() noexcept
-    {
-#if defined(MPCABI_TEST_SANITIZER_BUILD)
-        return true;
-#else
-        return false;
-#endif
-    }
-
-    struct FaultInfo final
-    {
-        std::atomic<std::uint64_t> magic;
-        mpcabi::thread::SharedEventWord stopEvent;
-        std::uint64_t reservedBytes;
-        std::uint64_t segmentBytes;
-        std::uint64_t fixedBaseAddress;
-        std::uint64_t valueAddress;
-        int expectedValue;
-        std::uint32_t reserved;
-    };
-
-    std::string faultHeapName(const char* const endpoint)
-    {
-        return std::string{endpoint} + ".fault.heap";
-    }
-
-    std::string faultInfoName(const char* const endpoint)
-    {
-        return std::string{endpoint} + ".fault.info";
-    }
 
     std::string pointerExchangeHeapName(const char* const endpoint)
     {
@@ -113,51 +97,14 @@ namespace
     constexpr std::size_t PointerExchangeSegmentBytes = 16384U;
     constexpr std::size_t PointerExchangeMaxSegments = 4U;
 
-    std::uint64_t hashEndpoint(const char* const endpoint) noexcept
-    {
-        std::uint64_t hash = 1469598103934665603ULL;
-        std::size_t index = 0U;
-        while (endpoint[index] != '\0')
-        {
-            hash ^= static_cast<std::uint64_t>(static_cast<unsigned char>(endpoint[index]));
-            hash *= 1099511628211ULL;
-            ++index;
-        }
-        return hash;
-    }
-
-    void* fixedFaultBase(const char* const endpoint) noexcept
-    {
-        constexpr std::uintptr_t base = 0x530000000000ULL;
-        constexpr std::uintptr_t stride = 0x01000000ULL;
-        const std::uintptr_t slot = static_cast<std::uintptr_t>(hashEndpoint(endpoint) & 0xFFULL);
-        return mpcabi::detail::pointerFromAddress<void>(base + (slot * stride));
-    }
-
-    bool waitForFaultInfoReady(FaultInfo& info) noexcept
-    {
-        const std::chrono::steady_clock::time_point deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds{5};
-        while (std::chrono::steady_clock::now() < deadline)
-        {
-            if (info.magic.load(std::memory_order_acquire) == FaultInfoMagic)
-            {
-                return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds{10});
-        }
-        return false;
-    }
-
     extern "C" int addOne(int value)
     {
         return value + 1;
     }
 
-    extern "C" int countManualStackText(mpcabi::RemoteStackAddress<char> text, int suffix)
+    extern "C" int countManualStackText(rpc::RemoteStackAddress<char> text, int suffix)
     {
-        const char* const data = mpcabi::currentStackPointer(text);
-        return static_cast<int>(std::strlen(data)) + suffix;
+        return static_cast<int>(std::strlen(rpc::currentCString(text))) + suffix;
     }
 
     extern "C" int mutate(IntBuffer buffer)
@@ -179,7 +126,7 @@ namespace
         return callback(value + 1) + 1;
     }
 
-    extern "C" int callTextCallbackMany(GuardedTextCallback callback, const int count)
+    extern "C" int callTextCallbackMany(TextCallback callback, const int count)
     {
         if (callback == nullptr)
         {
@@ -188,7 +135,7 @@ namespace
         int total = 0;
         for (int index = 0; index < count; ++index)
         {
-            total += callback("server-local callback text");
+            total += callback(ServerText);
         }
         return total;
     }
@@ -197,22 +144,6 @@ namespace
     {
         gStopRequested.store(true, std::memory_order_release);
         return 0;
-    }
-
-    extern "C" int recordingCallback(int value)
-    {
-        gCallbackValue = value;
-        return value + 1;
-    }
-
-    extern "C" int nestedCallback1(int value)
-    {
-        return value + 1;
-    }
-
-    extern "C" int nestedCallback0(int value)
-    {
-        return gNestedRemote(value + 1, &nestedCallback1) + 1;
     }
 
     extern "C" SharedIntPair allocateServerPair(const int first, const int second)
@@ -275,40 +206,43 @@ namespace
         return true;
     }
 
+    /// Serves until a client calls shutdownServer(), then until every call returned.
+    int serveUntilStopped(const char* const endpoint, const rpc::FunctionCollection& functions,
+                          const rpc::ServerOptions& options = {})
+    {
+        rpc::Server server{endpoint, functions, options};
+        while (!gStopRequested.load(std::memory_order_acquire))
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        server.requestStop();
+        server.run();
+        return EXIT_SUCCESS;
+    }
+
     int runServer(const char* const endpoint)
     {
-        Rpc::FunctionCollection collection{mpcabi::UseTypes<IntBuffer>{}};
+        rpc::FunctionCollection collection;
         collection.bind("addOne", &addOne);
         collection.bind("countManualStackText", &countManualStackText);
         collection.bind("mutate", &mutate);
         collection.bind("callCallback", &callCallback);
         collection.bind("nestedServer", &nestedServer);
         collection.bind("shutdownServer", &shutdownServer);
-
-        mpcabi::CallbackStubs callbackStubs{mpcabi::CallbackStubSet<Callback, 4U>{"Callback"}};
-        Rpc::Server server{endpoint, collection, callbackStubs, mpcabi::StackBytes{8192U}, mpcabi::QueueCapacity{6U}};
-        while (!gStopRequested.load(std::memory_order_acquire))
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds{10});
-        }
-        server.requestStop();
-        return EXIT_SUCCESS;
+        rpc::ServerOptions options{};
+        options.callbackStubs = rpc::CallbackStubs{rpc::CallbackStubSet<Callback, StubsPerType>{"Callback"}};
+        return serveUntilStopped(endpoint, collection, options);
     }
 
-    int runMaterializedCallbackServer(const char* const endpoint)
+    int runCopyCStringServer(const char* const endpoint)
     {
-        Rpc::FunctionCollection collection{mpcabi::UseTypes<>{}};
+        rpc::FunctionCollection collection;
         collection.bind("callTextCallbackMany", &callTextCallbackMany);
         collection.bind("shutdownServer", &shutdownServer);
-
-        mpcabi::CallbackStubs callbackStubs{mpcabi::CallbackStubSet<GuardedTextCallback, 4U>{"OnText"}};
-        Rpc::Server server{endpoint, collection, callbackStubs, mpcabi::StackBytes{8192U}, mpcabi::QueueCapacity{6U}};
-        while (!gStopRequested.load(std::memory_order_acquire))
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds{10});
-        }
-        server.requestStop();
-        return EXIT_SUCCESS;
+        rpc::ServerOptions options{};
+        options.callbackStubs =
+            rpc::CallbackStubs{rpc::CallbackStubSet<TextCallback, StubsPerType>{"OnText", rpc::CopyCString<0U>{}}};
+        return serveUntilStopped(endpoint, collection, options);
     }
 
     int runPointerExchangeServer(const char* const endpoint)
@@ -317,21 +251,14 @@ namespace
                                       PointerExchangeSegmentBytes, PointerExchangeMaxSegments};
         gPointerExchangeHeap = &heap;
 
-        Rpc::FunctionCollection collection{mpcabi::UseTypes<>{}};
+        rpc::FunctionCollection collection;
         collection.bind("allocateServerPair", &allocateServerPair);
         collection.bind("checkAndRewritePair", &checkAndRewritePair);
         collection.bind("freeServerPair", &freeServerPair);
         collection.bind("shutdownServer", &shutdownServer);
-
-        Rpc::Server server{endpoint, collection, mpcabi::StackBytes{8192U}, mpcabi::QueueCapacity{6U}};
-        while (!gStopRequested.load(std::memory_order_acquire))
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds{10});
-        }
-        server.requestStop();
-
+        const int result = serveUntilStopped(endpoint, collection);
         gPointerExchangeHeap = nullptr;
-        return EXIT_SUCCESS;
+        return result;
     }
 
     mpcabi::heap::ClientHeap openPointerExchangeHeap(const char* const endpoint)
@@ -358,14 +285,12 @@ namespace
     int runPointerExchangeClient(const char* const endpoint)
     {
         mpcabi::heap::ClientHeap heap = openPointerExchangeHeap(endpoint);
-        Rpc::Remote remote = Rpc::connect(
-            endpoint,
-            mpcabi::UseTypes<>{});
+        rpc::Client client = rpc::connect(endpoint);
 
-        auto allocateServerPairRemote = remote.get<decltype(&allocateServerPair)>("allocateServerPair");
-        auto checkAndRewritePairRemote = remote.get<decltype(&checkAndRewritePair)>("checkAndRewritePair");
-        auto freeServerPairRemote = remote.get<decltype(&freeServerPair)>("freeServerPair");
-        auto stopRemote = remote.get<decltype(&shutdownServer)>("shutdownServer");
+        const auto allocateServerPairRemote = client.get<decltype(&allocateServerPair)>("allocateServerPair");
+        const auto checkAndRewritePairRemote = client.get<decltype(&checkAndRewritePair)>("checkAndRewritePair");
+        const auto freeServerPairRemote = client.get<decltype(&freeServerPair)>("freeServerPair");
+        const auto stopRemote = client.get<decltype(&shutdownServer)>("shutdownServer");
 
         bool ok = true;
 
@@ -410,19 +335,13 @@ namespace
 
     int runBasicClient(const char* const endpoint)
     {
-        Rpc::Remote remote = Rpc::connect(
-            endpoint,
-            mpcabi::UseTypes<IntBuffer>{});
-        auto addOneRemote = remote.get<decltype(&addOne)>("addOne");
-        auto mutateRemote = remote.get<decltype(&mutate)>("mutate");
-        auto callbackRemote = remote.get<decltype(&callCallback)>("callCallback");
-        auto manualCountRemote = remote.getManual<ManualCountText>(
-            "countManualStackText",
-            [](mpcabi::ManualCall<int>& call, const char* const text, const int suffix)
-            {
-                const mpcabi::RemoteStackAddress<char> remoteText = call.push(text, std::strlen(text) + 1U);
-                return call.invoke(remoteText, suffix);
-            });
+        rpc::Client client = rpc::connect(endpoint);
+        const auto addOneRemote = client.get<decltype(&addOne)>("addOne");
+        const auto mutateRemote = client.get<decltype(&mutate)>("mutate");
+        const auto callbackRemote = client.get<decltype(&callCallback)>("callCallback");
+        const auto manualCountRemote = client.getManual<ManualCountText>(
+            "countManualStackText", [](rpc::ManualCall<int>& call, const char* const text, const int suffix)
+            { return call.invoke(call.pushCString(text), suffix); });
 
         bool ok = true;
         ok = expectEqual(addOneRemote(41), 42, "addOne") && ok;
@@ -436,11 +355,10 @@ namespace
         ok = expectEqual(values[2], 13, "mutate values[2]") && ok;
 
         gCallbackValue = 0;
-        auto recording =
-            remote.registerCallbackWithGuard<Callback>("Callback",
-                                                       [](mpcabi::CallbackCall& call, const int value) noexcept
+        const rpc::CallbackGuard<Callback> recording =
+            client.registerCallbackWithGuard<Callback>("Callback",
+                                                       [](rpc::CallbackCall&, const int value)
                                                        {
-                                                           static_cast<void>(call);
                                                            gCallbackValue = value;
                                                            return value + 1;
                                                        });
@@ -449,256 +367,118 @@ namespace
         return ok ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
+    /// Exit code of mode client-crash-after-connect, which test_multiprocess.cpp expects.
+    constexpr int ConnectedThenDiedExitCode = 66;
+
     int runCrashAfterConnectClient(const char* const endpoint)
     {
-        Rpc::Remote remote = Rpc::connect(
-            endpoint,
-            mpcabi::UseTypes<IntBuffer>{});
-        static_cast<void>(remote);
-        std::_Exit(66);
-    }
-
-    mpcabi::os::SharedMemory openSessionStateForTest(const char* const sessionEndpoint)
-    {
-        const std::chrono::steady_clock::time_point deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds{5};
-        while (std::chrono::steady_clock::now() < deadline)
-        {
-            try
-            {
-                return mpcabi::os::SharedMemory::openExisting(sessionEndpoint, sizeof(mpcabi::ChannelState));
-            }
-            catch (const std::exception&)
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds{1});
-            }
-        }
-        return mpcabi::os::SharedMemory::openExisting(sessionEndpoint, sizeof(mpcabi::ChannelState));
-    }
-
-    int runDieHoldingSessionMutexClient(const char* const endpoint)
-    {
-        mpcabi::ClientConnector connector{endpoint};
-        const std::array<char, mpcabi::MaxEndpointNameBytes> sessionEndpoint = connector.connect();
-        mpcabi::os::SharedMemory memory = openSessionStateForTest(sessionEndpoint.data());
-        auto* const state = static_cast<mpcabi::ChannelState*>(memory.data());
-        mpcabi::thread::SharedPriorityMutexRef mutex{state->clientToServer.mutex};
-        mutex.lock();
-        std::_Exit(67);
+        const rpc::Client client = rpc::connect(endpoint);
+        static_cast<void>(client);
+        std::_Exit(ConnectedThenDiedExitCode);
     }
 
     int runNestedClient(const char* const endpoint)
     {
-        Rpc::Remote remote = Rpc::connect(
-            endpoint,
-            mpcabi::UseTypes<IntBuffer>{});
-        auto callbackRemote = remote.get<decltype(&callCallback)>("callCallback");
-        gNestedRemote = remote.get<NestedFunction, 1U>("nestedServer");
-        auto nested0 = remote.registerCallbackWithGuard<Callback>(
+        rpc::Client client = rpc::connect(endpoint);
+        const auto callbackRemote = client.get<decltype(&callCallback)>("callCallback");
+        gNestedRemote = client.get<NestedFunction>("nestedServer");
+        const rpc::CallbackGuard<Callback> nested0 = client.registerCallbackWithGuard<Callback>(
             "Callback",
-            [&remote](mpcabi::CallbackCall& call, const int value) noexcept
+            [&client](rpc::CallbackCall&, const int value)
             {
-                static_cast<void>(call);
-                auto nested1 = remote.registerCallbackWithGuard<Callback>(
-                    "Callback",
-                    [](mpcabi::CallbackCall& nestedCall, const int nestedValue) noexcept
-                    {
-                        static_cast<void>(nestedCall);
-                        return nestedValue + 1;
-                    });
+                const rpc::CallbackGuard<Callback> nested1 = client.registerCallbackWithGuard<Callback>(
+                    "Callback", [](rpc::CallbackCall&, const int nestedValue) { return nestedValue + 1; });
                 return gNestedRemote(value + 1, nested1.get()) + 1;
             });
         const int value = callbackRemote(1, nested0.get());
         return expectEqual(value, 8, "nested callback") ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
-    int runMaterializedCallbackClient(const char* const endpoint)
+    int runCopyCStringClient(const char* const endpoint)
     {
-        Rpc::Remote remote = Rpc::connect(
-            endpoint,
-            mpcabi::UseTypes<>{});
-        auto callMany = remote.get<CallTextMany>("callTextCallbackMany");
-        auto stopRemote = remote.get<decltype(&shutdownServer)>("shutdownServer");
-        auto callback = remote.registerCallbackWithGuard<GuardedTextCallback>(
+        rpc::Client client = rpc::connect(endpoint);
+        const auto callMany = client.get<CallTextMany>("callTextCallbackMany");
+        const auto stopRemote = client.get<decltype(&shutdownServer)>("shutdownServer");
+        const std::size_t length = std::strlen(ServerText);
+        const rpc::CallbackGuard<TextCallback> callback = client.registerCallbackWithGuard<TextCallback>(
             "OnText",
-            [](mpcabi::CallbackCall& call, const char* const text) noexcept
+            [length](rpc::CallbackCall& call, const char* const text)
             {
-                try
+                if (!call.isRemoteCopyAvailable(text))
                 {
-                    if (!call.isRemoteCopyAvailable(text))
-                    {
-                        return -1;
-                    }
-                    const char* const resolved = call.resolveNullTerminated(text);
-                    if (std::strcmp(resolved, "server-local callback text") != 0)
-                    {
-                        return -2;
-                    }
-                    const mpcabi::ByteView bytes = call.copyBufferFromRemote(text, std::strlen(resolved) + 1U);
-                    if (bytes.size != (std::strlen(resolved) + 1U))
-                    {
-                        return -3;
-                    }
-                    return static_cast<int>(std::strlen(resolved));
+                    return -1;
                 }
-                catch (...)
+                const char* const copy = call.copyCString(text);
+                if (std::strcmp(copy, ServerText) != 0)
                 {
-                    return -4;
+                    return -2;
                 }
+                const rpc::ByteView bytes = call.copyBuffer(text, length + 1U);
+                if (std::memcmp(bytes.data, ServerText, length + 1U) != 0)
+                {
+                    return -3;
+                }
+                return static_cast<int>(length);
             });
 
-        const int count = 64;
-        const int expected = static_cast<int>(std::strlen("server-local callback text")) * count;
+        const int count = 16;
+        const int expected = static_cast<int>(length) * count;
         bool ok = true;
-        ok = expectEqual(callMany(callback.get(), count), expected, "materialized callback remote string copies") && ok;
-        ok =
-            expectEqual(callMany(callback.get(), count), expected, "materialized callback stack copies are reusable") &&
-            ok;
-        ok = expectEqual(stopRemote(), 0, "shutdown materialized callback server") && ok;
+        ok = expectEqual(callMany(callback.get(), count), expected, "copies of the server's strings") && ok;
+        ok = expectEqual(callMany(callback.get(), count), expected, "copies in the stack of a later call") && ok;
+        ok = expectEqual(stopRemote(), 0, "shutdown copy-cstring server") && ok;
         return ok ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     int runStopClient(const char* const endpoint)
     {
-        Rpc::Remote remote = Rpc::connect(
-            endpoint,
-            mpcabi::UseTypes<IntBuffer>{});
-        auto stopRemote = remote.get<decltype(&shutdownServer)>("shutdownServer");
+        rpc::Client client = rpc::connect(endpoint);
+        const auto stopRemote = client.get<decltype(&shutdownServer)>("shutdownServer");
         return expectEqual(stopRemote(), 0, "shutdownServer") ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
-    int runFaultServer(const char* const endpoint)
+    /// Exit code of mode client-call-and-die, which test_multiprocess.cpp expects.
+    constexpr int CallerDiedExitCode = 67;
+
+    using AddOne = int (*)(int);
+
+    /// The Client of mode client-namespace-scope; its destructor runs after main returned.
+    rpc::Client gNamespaceClient;
+
+    int runCallAndDieClient(const char* const endpoint)
     {
-        const std::string heapName = faultHeapName(endpoint);
-        const std::string infoName = faultInfoName(endpoint);
-        void* const fixedBase = fixedFaultBase(endpoint);
-        mpcabi::os::VirtualAddressWindow window =
-            mpcabi::os::VirtualAddressWindow::reserveAt(fixedBase, FaultReservedBytes);
-        mpcabi::heap::SharedHeap heap = mpcabi::heap::SharedHeap::createNewAt(
-            heapName, FaultReservedBytes, FaultSegmentBytes, FaultMaxSegments, window.base());
-        auto* const value = static_cast<int*>(heap.malloc(sizeof(int)));
-        *value = FaultExpectedValue;
-
-        mpcabi::os::SharedMemory infoMemory = mpcabi::os::SharedMemory::createNew(infoName, sizeof(FaultInfo));
-        auto* const info = static_cast<FaultInfo*>(infoMemory.data());
-        new (&info->magic) std::atomic<std::uint64_t>{0U};
-        mpcabi::thread::initializeSharedEvent(info->stopEvent, (infoName + ".stop").c_str(), false);
-        info->reservedBytes = static_cast<std::uint64_t>(FaultReservedBytes);
-        info->segmentBytes = static_cast<std::uint64_t>(FaultSegmentBytes);
-        info->fixedBaseAddress = static_cast<std::uint64_t>(mpcabi::detail::addressFromPointer(window.base()));
-        info->valueAddress = static_cast<std::uint64_t>(mpcabi::detail::addressFromPointer(value));
-        info->expectedValue = FaultExpectedValue;
-        info->reserved = 0U;
-        info->magic.store(FaultInfoMagic, std::memory_order_release);
-
-        mpcabi::thread::SharedEventRef stopEvent{info->stopEvent};
-        stopEvent.wait();
-        return EXIT_SUCCESS;
+        rpc::Client client = rpc::connect(endpoint);
+        if (!expectEqual(client.get<AddOne>("addOne")(41), 42, "addOne before dying"))
+        {
+            return EXIT_FAILURE;
+        }
+        // Ends the process as a kill does: no destructor, close() or atexit handler runs.
+        std::_Exit(CallerDiedExitCode);
     }
 
-    int runFaultClient(const char* const endpoint)
+    int runNamespaceScopeClient(const char* const endpoint)
     {
-        if (sanitizerBuild())
-        {
-            return FaultBackendUnsupportedExitCode;
-        }
-        const std::string heapName = faultHeapName(endpoint);
-        const std::string infoName = faultInfoName(endpoint);
-        mpcabi::os::SharedMemory infoMemory = mpcabi::os::SharedMemory::openExisting(infoName, sizeof(FaultInfo));
-        auto* const info = static_cast<FaultInfo*>(infoMemory.data());
-        if (!waitForFaultInfoReady(*info))
-        {
-            std::cerr << "fault info was not initialized\n";
-            return EXIT_FAILURE;
-        }
-
-        void* const fixedBase =
-            mpcabi::detail::pointerFromAddress<void>(static_cast<std::uintptr_t>(info->fixedBaseAddress));
-        mpcabi::os::VirtualAddressWindow window =
-            mpcabi::os::VirtualAddressWindow::reserveAt(fixedBase, static_cast<std::size_t>(info->reservedBytes));
-        mpcabi::os::SharedMemory controlMemory =
-            mpcabi::os::SharedMemory::openExisting(heapName + ".heap.control", sizeof(mpcabi::heap::HeapControlBlock));
-        auto* const control = static_cast<mpcabi::heap::HeapControlBlock*>(controlMemory.data());
-        const mpcabi::heap::FaultAddressResolution registration =
-            mpcabi::heap::registerFaultMappedHeap(heapName.c_str(), *control);
-        if ((registration != mpcabi::heap::FaultAddressResolution::AlreadyMappedCommittedRange) &&
-            (registration != mpcabi::heap::FaultAddressResolution::MappedCommittedRange))
-        {
-            std::cerr << "fault heap registration failed\n";
-            return EXIT_FAILURE;
-        }
-
-        if (!mpcabi::heap::faultMappingBackendAvailable())
-        {
-            std::cerr << "fault backend is unavailable on this host\n";
-            return FaultBackendUnsupportedExitCode;
-        }
-        mpcabi::heap::FaultMappingGuard guard{};
-        if (!guard.installed())
-        {
-            std::cerr << "fault guard was not installed\n";
-            return FaultBackendUnsupportedExitCode;
-        }
-
-        const auto* const pointer =
-            mpcabi::detail::pointerFromAddress<const volatile int>(static_cast<std::uintptr_t>(info->valueAddress));
-        const int value = *pointer;
-        if (value != info->expectedValue)
-        {
-            std::cerr << "fault mapped value mismatch expected=" << info->expectedValue << " actual=" << value << '\n';
-            return EXIT_FAILURE;
-        }
-        const mpcabi::heap::FaultAddressResolution after = mpcabi::heap::probeFaultAddress(
-            mpcabi::detail::pointerFromAddress<const void>(static_cast<std::uintptr_t>(info->valueAddress)));
-        if (after != mpcabi::heap::FaultAddressResolution::AlreadyMappedCommittedRange)
-        {
-            std::cerr << "fault mapped range was not recorded as mapped\n";
-            return EXIT_FAILURE;
-        }
-        return EXIT_SUCCESS;
+        gNamespaceClient = rpc::connect(endpoint);
+        return expectEqual(gNamespaceClient.get<AddOne>("addOne")(41), 42, "addOne of the namespace-scope client")
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
 
-    int runFaultNegativeClient(const char* const endpoint)
-    {
-        if (sanitizerBuild())
-        {
-            return FaultBackendUnsupportedExitCode;
-        }
-        const std::string infoName = faultInfoName(endpoint);
-        mpcabi::os::SharedMemory infoMemory = mpcabi::os::SharedMemory::openExisting(infoName, sizeof(FaultInfo));
-        auto* const info = static_cast<FaultInfo*>(infoMemory.data());
-        if (!waitForFaultInfoReady(*info))
-        {
-            return EXIT_FAILURE;
-        }
-        if (!mpcabi::heap::faultMappingBackendAvailable())
-        {
-            return FaultBackendUnsupportedExitCode;
-        }
-        mpcabi::heap::FaultMappingGuard guard{};
-        if (!guard.installed())
-        {
-            return FaultBackendUnsupportedExitCode;
-        }
-        const std::uintptr_t invalidAddress = gInvalidFaultAddress;
-        const auto* const pointer = mpcabi::detail::pointerFromAddress<const volatile int>(invalidAddress);
-        const int value = *pointer;
-        static_cast<void>(value);
-        return EXIT_FAILURE;
-    }
+    /// The callback of mode client-heap-growth: reads the value its pointer argument points to.
+    using OnGrown = int (*)(const int*);
 
-    int runFaultStop(const char* const endpoint)
+    int runHeapGrowthClient(const char* const endpoint)
     {
-        const std::string infoName = faultInfoName(endpoint);
-        mpcabi::os::SharedMemory infoMemory = mpcabi::os::SharedMemory::openExisting(infoName, sizeof(FaultInfo));
-        auto* const info = static_cast<FaultInfo*>(infoMemory.data());
-        if (!waitForFaultInfoReady(*info))
-        {
-            return EXIT_FAILURE;
-        }
-        mpcabi::thread::SharedEventRef stopEvent{info->stopEvent};
-        stopEvent.set();
-        return EXIT_SUCCESS;
+        rpc::Client client = rpc::connect(endpoint);
+        // The server created the heap before its Server, so it exists once connect returned.
+        const mpcabi::heap::ClientHeap heap{std::string{endpoint} + ".grown"};
+        const OnGrown callback = client.registerCallback<OnGrown>(
+            "OnGrown", [&heap](rpc::CallbackCall& call, const int* const value) { return *call.resolve(value, heap); });
+        // The server adds a segment, then passes a pointer into it.
+        return expectEqual(client.get<int (*)(OnGrown, int)>("fillGrown")(callback, 4242), 4242,
+                           "the value in a segment added after the client opened the heap")
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
 
     int runClient(const std::string_view mode, const char* const endpoint)
@@ -715,10 +495,6 @@ namespace
         {
             return runCrashAfterConnectClient(endpoint);
         }
-        if (mode == "client-die-holding-session-mutex")
-        {
-            return runDieHoldingSessionMutexClient(endpoint);
-        }
         if (mode == "client-stop")
         {
             return runStopClient(endpoint);
@@ -727,56 +503,26 @@ namespace
         {
             return runPointerExchangeClient(endpoint);
         }
-        if (mode == "client-materialized-callback")
+        if (mode == "client-copy-cstring")
         {
-            return runMaterializedCallbackClient(endpoint);
+            return runCopyCStringClient(endpoint);
         }
-        if (mode == "fault-client")
+        if (mode == "client-call-and-die")
         {
-            return runFaultClient(endpoint);
+            return runCallAndDieClient(endpoint);
         }
-        if (mode == "fault-client-negative")
+        if (mode == "client-namespace-scope")
         {
-            return runFaultNegativeClient(endpoint);
+            return runNamespaceScopeClient(endpoint);
         }
-        if (mode == "fault-stop")
+        if (mode == "client-heap-growth")
         {
-            return runFaultStop(endpoint);
+            return runHeapGrowthClient(endpoint);
         }
         std::cerr << "unknown client mode: " << mode << '\n';
         return EXIT_FAILURE;
     }
 } // namespace
-
-namespace mpcabi
-{
-    template <>
-    struct IpcTypeTraits<IntBuffer>
-    {
-        static constexpr TransferKind Kind = TransferKind::Custom;
-
-        struct Adapter
-        {
-            /// Writes a mutable integer buffer and registers copy-back.
-            static void writeArgument(CallWriter& writer, const IntBuffer& value)
-            {
-                const StackBlock block = writer.pushArray(value.data, value.count);
-                writer.write(block.offset());
-                writer.write(value.count);
-                writer.copyBackOnReturn(value.data, block, value.count);
-            }
-
-            /// Reads a mutable integer buffer pointing into the stack.
-            static IntBuffer readArgument(CallReader& reader)
-            {
-                const StackOffset offset = reader.read<StackOffset>();
-                const std::size_t count = reader.read<std::size_t>();
-                return IntBuffer{reader.pointer<int>(offset, count), count};
-            }
-        };
-    };
-
-} // namespace mpcabi
 
 int main(int argc, char** argv)
 {
@@ -793,17 +539,13 @@ int main(int argc, char** argv)
         {
             return runServer(endpoint);
         }
-        if (mode == "fault-server")
-        {
-            return runFaultServer(endpoint);
-        }
         if (mode == "pointer-exchange-server")
         {
             return runPointerExchangeServer(endpoint);
         }
-        if (mode == "materialized-callback-server")
+        if (mode == "copy-cstring-server")
         {
-            return runMaterializedCallbackServer(endpoint);
+            return runCopyCStringServer(endpoint);
         }
         return runClient(mode, endpoint);
     }

@@ -2,4 +2,14 @@
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
 include("${CMAKE_CURRENT_LIST_DIR}/mpcabiTargets.cmake")
+
+# 1 for a shared mpcabi, 0 for a static one.
+set(mpcabi_SHARED @MPCABI_SHARED@)
+# userfaultfd or signal; empty on Windows.
+set(mpcabi_LINUX_FAULT_BACKEND "@MPCABI_CONFIG_FAULT_BACKEND@")
+# Each component's target, mpcabi::<component>, is the whole library.
+set(mpcabi_os_FOUND TRUE)
+set(mpcabi_thread_FOUND TRUE)
+set(mpcabi_rpc_FOUND TRUE)
+set(mpcabi_heap_FOUND TRUE)
 check_required_components(mpcabi)

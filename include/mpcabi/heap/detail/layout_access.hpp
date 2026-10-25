@@ -2,62 +2,61 @@
 // SPDX-License-Identifier: MIT
 
 /// \file
-/// \brief Internal implementation helper. Not part of the public API.
+/// Pointer arithmetic over a mapped heap segment: its segment header, block headers and payloads.
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
-#include <mpcabi/heap/shared_structs.hpp>
+#include <mpcabi/config.hpp>
+#include <mpcabi/heap/detail/shared_structs.hpp>
 
 namespace mpcabi::heap::detail
 {
+    MPCABI_BEGIN_NAMESPACE
 
-    /// Returns a mutable byte pointer used for shared-segment layout arithmetic.
+    /// `pointer` as bytes, for layout arithmetic.
     inline unsigned char* mutableBytes(void* const pointer) noexcept
     {
         return static_cast<unsigned char*>(pointer);
     }
 
-    /// Returns an immutable byte pointer used for shared-segment layout arithmetic.
+    /// `pointer` as const bytes, for layout arithmetic.
     inline const unsigned char* constBytes(const void* const pointer) noexcept
     {
         return static_cast<const unsigned char*>(pointer);
     }
 
-    /// Returns a block header from a segment-local byte offset.
-    ///
-    /// The segment initializer and allocator maintain alignment so that this overlay is valid for BlockHeader.
+    /// The block header at segment-local `offset`; the segment initializer and the allocator keep block headers
+    /// aligned.
     inline BlockHeader* blockAt(unsigned char* const segmentBase, const std::uint64_t offset) noexcept
     {
         return reinterpret_cast<BlockHeader*>(segmentBase + offset);
     }
 
-    /// Returns an immutable block header from a segment-local byte offset.
     inline const BlockHeader* blockAt(const unsigned char* const segmentBase, const std::uint64_t offset) noexcept
     {
         return reinterpret_cast<const BlockHeader*>(segmentBase + offset);
     }
 
-    /// Returns the segment header stored at the start of a mapped heap segment.
+    /// The segment header at the start of a mapped segment.
     inline SegmentHeader* segmentAt(void* const segmentBase) noexcept
     {
         return reinterpret_cast<SegmentHeader*>(segmentBase);
     }
 
-    /// Returns the segment header stored at the start of a mapped heap segment.
     inline SegmentHeader* segmentAt(unsigned char* const segmentBase) noexcept
     {
         return reinterpret_cast<SegmentHeader*>(segmentBase);
     }
 
-    /// Returns the block header immediately preceding a user allocation payload.
+    /// The block header right before `payload`.
     inline BlockHeader* blockBeforePayload(void* const payload) noexcept
     {
         return reinterpret_cast<BlockHeader*>(mutableBytes(payload) - sizeof(BlockHeader));
     }
 
-    /// Returns the user payload address immediately after a block header.
+    /// The payload right after `block`.
     inline void* payloadAfter(BlockHeader& block) noexcept
     {
         return static_cast<void*>(reinterpret_cast<unsigned char*>(&block) + sizeof(BlockHeader));
@@ -69,10 +68,11 @@ namespace mpcabi::heap::detail
         return static_cast<std::uint64_t>(reinterpret_cast<const unsigned char*>(&block) - segmentBase);
     }
 
-    /// Returns a block header address from a known segment-local byte offset.
+    /// blockAt() for a size_t offset.
     inline BlockHeader* blockFromOffset(unsigned char* const segmentBase, const std::size_t offset) noexcept
     {
         return reinterpret_cast<BlockHeader*>(segmentBase + offset);
     }
 
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::heap::detail

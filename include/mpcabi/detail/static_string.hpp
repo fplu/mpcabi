@@ -2,24 +2,29 @@
 // SPDX-License-Identifier: MIT
 
 /// \file
-/// \brief Internal implementation helper. Not part of the public API.
+/// A fixed-capacity string that never allocates.
 
 #pragma once
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <mpcabi/config.hpp>
 
 namespace mpcabi::detail
 {
+    MPCABI_BEGIN_NAMESPACE
 
     /// Fixed-capacity null-terminated string with no dynamic allocation.
+    ///
+    /// Appends that do not fit are cut and set truncated(). Diagnostics may accept that; object-name builders check
+    /// truncated() and fail instead of using a cut name.
     template <std::size_t Capacity>
     class StaticString final
     {
       public:
         /// Creates an empty string.
-        StaticString() noexcept : storage_{}, size_{0U}
+        StaticString() noexcept : storage_{}, size_{0U}, truncated_{false}
         {
             storage_[0U] = '\0';
         }
@@ -30,14 +35,15 @@ namespace mpcabi::detail
             append(text);
         }
 
-        /// Clears the string content.
+        /// Clears the string content and the truncation flag.
         void clear() noexcept
         {
             size_ = 0U;
+            truncated_ = false;
             storage_[0U] = '\0';
         }
 
-        /// Appends a null-terminated C string, truncating if capacity is exhausted.
+        /// Appends `text`; null appends nothing.
         void append(const char* const text) noexcept
         {
             if (text == nullptr)
@@ -51,6 +57,10 @@ namespace mpcabi::detail
                 ++size_;
                 ++index;
             }
+            if (text[index] != '\0')
+            {
+                truncated_ = true;
+            }
             storage_[size_] = '\0';
         }
 
@@ -62,6 +72,10 @@ namespace mpcabi::detail
                 storage_[size_] = value;
                 ++size_;
                 storage_[size_] = '\0';
+            }
+            else
+            {
+                truncated_ = true;
             }
         }
 
@@ -84,7 +98,7 @@ namespace mpcabi::detail
             }
         }
 
-        /// Returns true when the string contains a null-terminated token.
+        /// Reports whether `token` occurs in the string; false for a null or empty token.
         bool contains(const char* const token) const noexcept
         {
             if ((token == nullptr) || (token[0U] == '\0'))
@@ -106,7 +120,6 @@ namespace mpcabi::detail
             return false;
         }
 
-        /// Returns the string as a null-terminated C string.
         const char* c_str() const noexcept
         {
             return storage_.data();
@@ -118,30 +131,37 @@ namespace mpcabi::detail
             return storage_.data();
         }
 
-        /// Returns immutable storage.
         const char* data() const noexcept
         {
             return storage_.data();
         }
 
-        /// Returns the current character count excluding the terminator.
+        /// Characters, without the terminator.
         std::size_t size() const noexcept
         {
             return size_;
         }
 
-        /// Returns the maximum character count including the terminator.
+        /// Characters it holds, with the terminator.
         constexpr std::size_t capacity() const noexcept
         {
             return Capacity;
+        }
+
+        /// True when an append since construction or the last clear() did not fit.
+        bool truncated() const noexcept
+        {
+            return truncated_;
         }
 
       private:
         /// Inline null-terminated storage.
         std::array<char, Capacity> storage_;
 
-        /// Character count excluding the terminator.
         std::size_t size_;
+
+        bool truncated_;
     };
 
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::detail

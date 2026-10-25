@@ -2,24 +2,25 @@
 // SPDX-License-Identifier: MIT
 
 /// \file
-/// \brief Declares process-local mutex primitives used by mpcabi.
+/// A process-local mutex and its scoped lock.
 
 #pragma once
 
+#include <mpcabi/config.hpp>
+
 namespace mpcabi::thread
 {
+    MPCABI_BEGIN_NAMESPACE
 
-    /// Owns a process-local priority-aware mutex.
-    ///
-    /// Construction validates and configures the native mutex object. Locking, try-locking, and unlocking are noexcept;
-    /// native failures after construction are treated as broken invariants and terminate the process.
-    class LocalMutex final
+    /// Owns a process-local mutex: on POSIX a PTHREAD_PRIO_INHERIT mutex when mpcabi is configured with
+    /// MPCABI_POSIX_PRIORITY_INHERITANCE=1 and the platform accepts it, a plain mutex otherwise; on Windows a critical
+    /// section. A native failure after construction terminates the process.
+    class MPCABI_API LocalMutex final
     {
       public:
-        /// Creates a configured local mutex.
+        /// \throws SharedSyncError (POSIX) or os::Error (Windows) when the platform refuses the mutex
         LocalMutex();
 
-        /// Releases the native mutex object.
         ~LocalMutex() noexcept;
 
         LocalMutex(const LocalMutex&) = delete;
@@ -27,34 +28,29 @@ namespace mpcabi::thread
         LocalMutex(LocalMutex&&) = delete;
         LocalMutex& operator=(LocalMutex&&) = delete;
 
-        /// Locks the mutex. Native failures after construction terminate.
         void lock() noexcept;
 
-        /// Attempts to lock the mutex without blocking. Native failures after construction terminate.
+        /// Tries to lock the mutex without blocking; returns whether it did.
         bool try_lock() noexcept;
 
-        /// Unlocks the mutex. Native failures after construction terminate.
         void unlock() noexcept;
 
       private:
         struct Native;
 
-        /// Owned platform-specific native mutex state.
         Native* native_;
     };
 
-    /// Minimal RAII guard for mutex types whose lock and unlock operations are noexcept.
+    /// Holds a mutex locked from construction to destruction, for mutex types whose lock() and unlock() are noexcept.
     template <typename TMutex>
     class LockGuard final
     {
       public:
-        /// Locks the referenced mutex.
         explicit LockGuard(TMutex& mutex) noexcept : mutex_{mutex}
         {
             mutex_.lock();
         }
 
-        /// Unlocks the referenced mutex.
         ~LockGuard() noexcept
         {
             mutex_.unlock();
@@ -64,11 +60,11 @@ namespace mpcabi::thread
         LockGuard& operator=(const LockGuard&) = delete;
 
       private:
-        /// Guarded mutex.
         TMutex& mutex_;
     };
 
     /// Guard type for LocalMutex.
     using LocalMutexGuard = LockGuard<LocalMutex>;
 
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::thread

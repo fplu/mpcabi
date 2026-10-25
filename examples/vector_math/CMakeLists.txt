@@ -1,18 +1,24 @@
-add_library(mpcabi_vector_math_engine vector_math_engine.cpp)
+# The vector_math API with a local and a remote implementation, the server of the remote one, and one client built
+# against each.
+if(NOT TARGET mpcabi_example_stop_signals)
+    add_subdirectory(../common ${CMAKE_CURRENT_BINARY_DIR}/common)
+endif()
+
+add_library(mpcabi_vector_math_engine STATIC vector_math_engine.cpp)
 target_include_directories(mpcabi_vector_math_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mpcabi_vector_math_engine PUBLIC mpcabi::heap)
 target_compile_features(mpcabi_vector_math_engine PUBLIC cxx_std_17)
 mpcabi_apply_warnings(mpcabi_vector_math_engine)
 mpcabi_apply_coverage(mpcabi_vector_math_engine)
 
-add_library(mpcabi_vector_math_local vector_math_local.cpp)
+add_library(mpcabi_vector_math_local STATIC vector_math_local.cpp)
 target_include_directories(mpcabi_vector_math_local PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mpcabi_vector_math_local PUBLIC mpcabi_vector_math_engine)
 target_compile_features(mpcabi_vector_math_local PUBLIC cxx_std_17)
 mpcabi_apply_warnings(mpcabi_vector_math_local)
 mpcabi_apply_coverage(mpcabi_vector_math_local)
 
-add_library(mpcabi_vector_math_remote_client vector_math_remote.cpp)
+add_library(mpcabi_vector_math_remote_client STATIC vector_math_remote.cpp)
 target_include_directories(mpcabi_vector_math_remote_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mpcabi_vector_math_remote_client PUBLIC mpcabi::rpc mpcabi::heap)
 target_compile_features(mpcabi_vector_math_remote_client PUBLIC cxx_std_17)
@@ -35,6 +41,12 @@ mpcabi_apply_coverage(mpcabi_vector_math_remote_client_example)
 
 add_executable(mpcabi_vector_math_remote_server server.cpp)
 target_include_directories(mpcabi_vector_math_remote_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(mpcabi_vector_math_remote_server PRIVATE mpcabi_vector_math_engine mpcabi::rpc mpcabi::heap)
+target_link_libraries(
+    mpcabi_vector_math_remote_server
+    PRIVATE
+        mpcabi_vector_math_engine
+        mpcabi_example_stop_signals
+        mpcabi::rpc
+        mpcabi::heap)
 mpcabi_apply_warnings(mpcabi_vector_math_remote_server)
 mpcabi_apply_coverage(mpcabi_vector_math_remote_server)

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/fplu/mpcabi/blob/main/docs/README.md
+    about: Getting started, guides, concepts and reference pages.
+  - name: Troubleshooting
+    url: https://github.com/fplu/mpcabi/blob/main/docs/troubleshooting.md
+    about: What an error message means and how to fix it.
+  - name: Vulnerability
+    url: https://github.com/fplu/mpcabi/security/advisories/new
+    about: Report it privately, as SECURITY.md says.

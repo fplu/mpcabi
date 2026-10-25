@@ -1,0 +1,83 @@
+name: Bug report
+description: mpcabi does not do what its documentation says.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Report a vulnerability through private vulnerability reporting, as SECURITY.md says, not here.
+        docs/troubleshooting.md explains most error messages.
+  - type: input
+    id: version
+    attributes:
+      label: mpcabi version
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system
+      description: The Windows version and build, or the Linux distribution and kernel version (uname -r).
+    validations:
+      required: true
+  - type: input
+    id: userfaultfd
+    attributes:
+      label: vm.unprivileged_userfaultfd
+      description: Linux only, from sysctl vm.unprivileged_userfaultfd.
+  - type: input
+    id: compiler
+    attributes:
+      label: Compiler and version
+    validations:
+      required: true
+  - type: dropdown
+    id: library
+    attributes:
+      label: Library
+      options:
+        - static
+        - shared
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Fault backend
+      options:
+        - Windows
+        - userfaultfd
+        - signal
+    validations:
+      required: true
+  - type: textarea
+    id: limits
+    attributes:
+      label: Limits other than the defaults
+      description: Each MPCABI_MAX_* option and MPCABI_POSIX_PRIORITY_INHERITANCE set when mpcabi was configured.
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Reproducer
+      description: The smallest code and commands that show the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Messages and logs
+      description: The exact messages, and the output of a failing test run with --output-on-failure.
+      render: shell

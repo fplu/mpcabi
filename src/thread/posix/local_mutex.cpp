@@ -1,18 +1,16 @@
 // Copyright (c) fplu
 // SPDX-License-Identifier: MIT
 
-/// \file
-/// \brief POSIX implementation of LocalMutex.
-
 #include <cerrno>
 #include <exception>
+#include <mpcabi/thread/error.hpp>
 #include <mpcabi/thread/local_mutex.hpp>
-#include <mpcabi/thread/shared_sync.hpp>
 #include <new>
 #include <pthread.h>
 
 namespace mpcabi::thread
 {
+    MPCABI_BEGIN_NAMESPACE
 
     struct LocalMutex::Native final
     {
@@ -28,14 +26,18 @@ namespace mpcabi::thread
             native_ = nullptr;
             throw SharedSyncError{"pthread_mutexattr_init failed"};
         }
-        if (::pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT) != 0)
+#if MPCABI_POSIX_PRIORITY_INHERITANCE
+        // Priority inheritance is best effort: a platform that refuses it gets a plain mutex.
+        const bool inherit = ::pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT) == 0;
+#else
+        const bool inherit = false;
+#endif
+        int result = ::pthread_mutex_init(&native_->mutex, &attributes);
+        if ((result != 0) && inherit && (::pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_NONE) == 0))
         {
-            static_cast<void>(::pthread_mutexattr_destroy(&attributes));
-            delete native_;
-            native_ = nullptr;
-            throw SharedSyncError{"pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT) failed"};
+            result = ::pthread_mutex_init(&native_->mutex, &attributes);
         }
-        if (::pthread_mutex_init(&native_->mutex, &attributes) != 0)
+        if (result != 0)
         {
             static_cast<void>(::pthread_mutexattr_destroy(&attributes));
             delete native_;
@@ -94,4 +96,5 @@ namespace mpcabi::thread
         }
     }
 
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::thread

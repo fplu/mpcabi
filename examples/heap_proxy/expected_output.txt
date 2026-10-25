@@ -1,0 +1,2 @@
+print_line: a text that the owner allocated
+foo returned 87

@@ -1,6 +1,12 @@
 build/
+/build*/
+/install*/
 cmake-build-*/
 out/
+/.vs/
+CMakeUserPresets.json
+.cache/
+__pycache__/
 *.o
 *.obj
 *.a
@@ -14,6 +20,10 @@ out/
 *.gcda
 *.gcno
 *.gcov
+*.profraw
+*.profdata
+*.swp
+*~
 compile_commands.json
 .DS_Store
 .vscode/

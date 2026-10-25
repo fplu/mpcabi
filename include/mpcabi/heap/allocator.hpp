@@ -2,40 +2,41 @@
 // SPDX-License-Identifier: MIT
 
 /// \file
-/// \brief Declares the public mpcabi API from allocator.hpp.
+/// A C++17 allocator that takes its storage from a shared heap.
 
 #pragma once
 
 #include <cstddef>
 #include <limits>
+#include <mpcabi/config.hpp>
 #include <mpcabi/heap/shared_heap.hpp>
 #include <new>
 #include <type_traits>
 
 namespace mpcabi::heap
 {
+    MPCABI_BEGIN_NAMESPACE
 
-    /// C++17 allocator that obtains storage from a SharedHeap handle.
+    /// C++17 allocator that takes storage from a SharedHeap, which must outlive it.
     template <typename T>
     class SharedHeapAllocator
     {
       public:
-        /// Allocated value type.
         using value_type = T;
 
-        /// Creates an allocator not bound to a heap.
+        /// An allocator without a heap: allocate() throws std::bad_alloc.
         SharedHeapAllocator() noexcept : heap_{nullptr} {}
 
-        /// Creates an allocator bound to a heap handle.
         explicit SharedHeapAllocator(SharedHeap& heap) noexcept : heap_{&heap} {}
 
-        /// Rebinds an allocator from another value type.
         template <typename TOther>
         SharedHeapAllocator(const SharedHeapAllocator<TOther>& other) noexcept : heap_{other.heap()}
         {
         }
 
-        /// Allocates storage for n objects.
+        /// SharedHeap::malloc of `n` objects.
+        /// \throws std::bad_alloc without a heap, for alignof(T) above DefaultAlignment, when the size overflows, and
+        /// when malloc returns null, whose reason the last error holds
         T* allocate(const std::size_t n)
         {
             if (heap_ == nullptr)
@@ -46,7 +47,7 @@ namespace mpcabi::heap
             {
                 throw std::bad_alloc{};
             }
-            if (n > (std::numeric_limits<std::size_t>::max() / sizeof(T)))
+            if (n > ((std::numeric_limits<std::size_t>::max)() / sizeof(T)))
             {
                 throw std::bad_alloc{};
             }
@@ -58,7 +59,7 @@ namespace mpcabi::heap
             return static_cast<T*>(pointer);
         }
 
-        /// Releases storage for n objects.
+        /// SharedHeap::free; nothing without a heap.
         void deallocate(T* const pointer, const std::size_t n) noexcept
         {
             static_cast<void>(n);
@@ -68,17 +69,14 @@ namespace mpcabi::heap
             }
         }
 
-        /// Returns the underlying heap handle.
         SharedHeap* heap() const noexcept
         {
             return heap_;
         }
 
-        /// Rebinds this allocator to another value type.
         template <typename TOther>
         struct rebind
         {
-            /// Allocator type rebound to TOther.
             using other = SharedHeapAllocator<TOther>;
         };
 
@@ -86,22 +84,21 @@ namespace mpcabi::heap
         template <typename>
         friend class SharedHeapAllocator;
 
-        /// Non-owning heap handle.
         SharedHeap* heap_;
     };
 
-    /// Compares two heap allocators for equality.
+    /// True when both allocators use the same heap.
     template <typename TLeft, typename TRight>
     bool operator==(const SharedHeapAllocator<TLeft>& left, const SharedHeapAllocator<TRight>& right) noexcept
     {
         return left.heap() == right.heap();
     }
 
-    /// Compares two heap allocators for inequality.
     template <typename TLeft, typename TRight>
     bool operator!=(const SharedHeapAllocator<TLeft>& left, const SharedHeapAllocator<TRight>& right) noexcept
     {
         return !(left == right);
     }
 
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::heap

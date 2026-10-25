@@ -6,7 +6,7 @@
 //   mpcabi_rpc_benchmark [--quick] [--json <file>]
 //
 // The executable starts a second copy of itself in server mode and measures every case from the client side, so
-// each number includes the full process boundary: serialization, the shared-memory queues, the server dispatch and
+// each number includes the full process boundary: serialization, the shared-memory links, the server dispatch and
 // the reply.
 
 #include "support/process.hpp"
@@ -27,6 +27,7 @@
 #include <mpcabi/version.hpp>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -37,7 +38,7 @@
 
 namespace
 {
-    using Rpc = mpcabi::Rpc;
+    namespace rpc = mpcabi::rpc;
     using Clock = std::chrono::steady_clock;
 
     // One heap segment holds the largest benchmark buffer.
@@ -48,8 +49,8 @@ namespace
     using Callback = int (*)(int);
     using Noop = void (*)();
     using Add = int (*)(int, int);
-    using SumStack = std::uint64_t (*)(mpcabi::RemoteStackAddress<unsigned char>);
-    using FillStack = void (*)(mpcabi::RemoteStackAddress<unsigned char>, unsigned char);
+    using SumStack = std::uint64_t (*)(rpc::RemoteStackAddress<unsigned char>);
+    using FillStack = void (*)(rpc::RemoteStackAddress<unsigned char>, unsigned char);
     using HeapAllocate = unsigned char* (*)(std::size_t);
     using HeapFree = void (*)(unsigned char*);
     using SumHeap = std::uint64_t (*)(const unsigned char*, std::size_t);
@@ -76,14 +77,14 @@ namespace
         return left + right;
     }
 
-    extern "C" std::uint64_t bench_sum_stack(const mpcabi::RemoteStackAddress<unsigned char> bytes)
+    extern "C" std::uint64_t bench_sum_stack(const rpc::RemoteStackAddress<unsigned char> bytes)
     {
-        return sumBytes(mpcabi::currentStackPointer(bytes), bytes.count());
+        return sumBytes(rpc::currentStackPointer(bytes), bytes.count());
     }
 
-    extern "C" void bench_fill_stack(const mpcabi::RemoteStackAddress<unsigned char> bytes, const unsigned char value)
+    extern "C" void bench_fill_stack(const rpc::RemoteStackAddress<unsigned char> bytes, const unsigned char value)
     {
-        std::memset(mpcabi::currentStackPointer(bytes), value, bytes.count());
+        std::memset(rpc::currentStackPointer(bytes), value, bytes.count());
     }
 
     extern "C" unsigned char* bench_heap_allocate(const std::size_t bytes)
@@ -119,7 +120,7 @@ namespace
         mpcabi::heap::ServerHeap heap{heapName, HeapReservedBytes, HeapSegmentBytes, HeapMaxSegments};
         gServerHeap = &heap;
 
-        Rpc::FunctionCollection functions{};
+        rpc::FunctionCollection functions;
         functions.bind<Noop>("noop", &bench_noop);
         functions.bind<Add>("add", &bench_add);
         functions.bind<SumStack>("sum_stack", &bench_sum_stack);
@@ -130,14 +131,17 @@ namespace
         functions.bind<CallBack>("call_back", &bench_call_back);
         functions.bind<Shutdown>("shutdown", &bench_shutdown);
 
-        mpcabi::CallbackStubs callbacks{mpcabi::CallbackStubSet<Callback, 4U>{"bench.Callback"}};
-        Rpc::Server server{endpoint, functions, callbacks, mpcabi::StackBytes{mpcabi::MaxStackBytes},
-                           mpcabi::QueueCapacity{mpcabi::MaxQueueMessageCount}};
+        rpc::ServerOptions options{};
+        options.callbackStubs = rpc::CallbackStubs{rpc::CallbackStubSet<Callback, 1U>{"bench.Callback"}};
+        // The stack size of the 0.17.2 baselines.
+        options.stackBytes = 65536U;
+        rpc::Server server{endpoint, functions, options};
         while (!gStopRequested.load(std::memory_order_acquire))
         {
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
         server.requestStop();
+        server.run();
         gServerHeap = nullptr;
         return EXIT_SUCCESS;
     }
@@ -177,6 +181,31 @@ namespace
         return (sorted[lower] * (1.0 - weight)) + (sorted[upper] * weight);
     }
 
+    // The row of `samplesUs`, each the mean of `batch` calls, measured in `totalSeconds`.
+    Result summarize(const std::string& name, std::vector<double> samplesUs, const std::size_t batch,
+                     const std::size_t bytesPerCall, const double totalSeconds)
+    {
+        const std::size_t calls = samplesUs.size() * batch;
+        double sumUs = 0.0;
+        for (const double sample : samplesUs)
+        {
+            sumUs += sample;
+        }
+        std::sort(samplesUs.begin(), samplesUs.end());
+
+        Result result{};
+        result.name = name;
+        result.calls = calls;
+        result.meanUs = sumUs / static_cast<double>(samplesUs.size());
+        result.p50Us = percentile(samplesUs, 0.50);
+        result.p90Us = percentile(samplesUs, 0.90);
+        result.p99Us = percentile(samplesUs, 0.99);
+        result.callsPerSecond = static_cast<double>(calls) / totalSeconds;
+        result.megabytesPerSecond =
+            (static_cast<double>(bytesPerCall) * static_cast<double>(calls)) / (totalSeconds * 1.0e6);
+        return result;
+    }
+
     // Times `batch` calls per sample. Batching keeps clock overhead out of sub-microsecond cases.
     template <typename TCall>
     Result measure(const std::string& name, const Budget& budget, const std::size_t batch,
@@ -207,25 +236,68 @@ namespace
                                 static_cast<double>(batch));
         }
 
-        const double totalSeconds = std::chrono::duration<double>(now - start).count();
-        const std::size_t calls = samplesUs.size() * batch;
-        double sumUs = 0.0;
-        for (const double sample : samplesUs)
-        {
-            sumUs += sample;
-        }
-        std::sort(samplesUs.begin(), samplesUs.end());
+        return summarize(name, std::move(samplesUs), batch, bytesPerCall,
+                         std::chrono::duration<double>(now - start).count());
+    }
 
+    // Times the first call of `call` on each of a series of new threads: the setup of the thread's link plus the call.
+    // Starting and joining the threads stays outside the samples.
+    template <typename TCall>
+    Result measureFirstCalls(const std::string& name, const Budget& budget, TCall&& call)
+    {
+        const auto firstCallUs = [&call]()
+        {
+            double sampleUs = 0.0;
+            std::thread thread{[&call, &sampleUs]()
+                               {
+                                   const Clock::time_point before = Clock::now();
+                                   call();
+                                   sampleUs = std::chrono::duration<double, std::micro>(Clock::now() - before).count();
+                               }};
+            thread.join();
+            return sampleUs;
+        };
+        const Clock::time_point warmupEnd = Clock::now() + (budget.duration / 10);
+        for (std::size_t warmupCalls = 0U; (warmupCalls < 3U) || (Clock::now() < warmupEnd); ++warmupCalls)
+        {
+            static_cast<void>(firstCallUs());
+        }
+
+        std::vector<double> samplesUs{};
+        double sumUs = 0.0;
+        const Clock::time_point end = Clock::now() + budget.duration;
+        while ((samplesUs.size() < budget.minSamples) ||
+               ((Clock::now() < end) && (samplesUs.size() < budget.maxSamples)))
+        {
+            samplesUs.push_back(firstCallUs());
+            sumUs += samplesUs.back();
+        }
+        return summarize(name, std::move(samplesUs), 1U, 0U, sumUs / 1.0e6);
+    }
+
+    // Runs `work(window)` on `threads` threads at once; each returns the calls it made. The row has the calls per
+    // second of all threads together, from before the first thread starts to after the last one ends.
+    template <typename TWork>
+    Result measureParallel(const std::string& name, const unsigned threads, const std::chrono::milliseconds window,
+                           TWork&& work)
+    {
+        std::atomic<std::uint64_t> total{0U};
+        std::vector<std::thread> workers{};
+        workers.reserve(threads);
+        const Clock::time_point start = Clock::now();
+        for (unsigned index = 0U; index < threads; ++index)
+        {
+            workers.emplace_back([&]() { total.fetch_add(work(window), std::memory_order_relaxed); });
+        }
+        for (std::thread& worker : workers)
+        {
+            worker.join();
+        }
+        const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
         Result result{};
         result.name = name;
-        result.calls = calls;
-        result.meanUs = sumUs / static_cast<double>(samplesUs.size());
-        result.p50Us = percentile(samplesUs, 0.50);
-        result.p90Us = percentile(samplesUs, 0.90);
-        result.p99Us = percentile(samplesUs, 0.99);
-        result.callsPerSecond = static_cast<double>(calls) / totalSeconds;
-        result.megabytesPerSecond =
-            (static_cast<double>(bytesPerCall) * static_cast<double>(calls)) / (totalSeconds * 1.0e6);
+        result.calls = static_cast<std::size_t>(total.load());
+        result.callsPerSecond = static_cast<double>(result.calls) / seconds;
         return result;
     }
 
@@ -294,41 +366,16 @@ namespace
 #endif
     }
 
-    template <typename TOpen>
-    auto retryUntil(const std::chrono::seconds timeout, TOpen&& open) -> decltype(open())
+    std::uint64_t remoteSumStack(rpc::Client& client, const std::vector<unsigned char>& buffer)
     {
-        const Clock::time_point deadline = Clock::now() + timeout;
-        for (;;)
-        {
-            try
-            {
-                return open();
-            }
-            catch (const std::exception&)
-            {
-                if (Clock::now() >= deadline)
-                {
-                    throw;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds{10});
-            }
-        }
+        rpc::ManualCall<std::uint64_t> call{client, "sum_stack"};
+        return call.invoke(call.pushArray(buffer.data(), buffer.size()));
     }
 
-    std::uint64_t remoteSumStack(Rpc::Remote& remote, const std::vector<unsigned char>& buffer)
+    void remoteFillStack(rpc::Client& client, std::vector<unsigned char>& buffer, const unsigned char value)
     {
-        mpcabi::ManualCall<std::uint64_t> call{remote.runtime(), "sum_stack"};
-        const mpcabi::RemoteStackAddress<unsigned char> bytes = call.push(buffer.data(), buffer.size());
-        return call.invoke(bytes);
-    }
-
-    void remoteFillStack(Rpc::Remote& remote, std::vector<unsigned char>& buffer, const unsigned char value)
-    {
-        mpcabi::ManualCall<void> call{remote.runtime(), "fill_stack"};
-        const mpcabi::RemoteStackAddress<unsigned char> bytes = call.pushUninitialized<unsigned char>(buffer.size());
-        const mpcabi::StackBlock block{bytes.offset(), buffer.size()};
-        call.writer().copyBackOnReturn(buffer.data(), block, buffer.size());
-        call.invoke(bytes, value);
+        rpc::ManualCall<void> call{client, "fill_stack"};
+        call.invoke(call.pushOutput(buffer.data(), buffer.size()), value);
     }
 
     std::string formatBytes(const std::size_t bytes)
@@ -358,9 +405,9 @@ namespace
             {
                 std::snprintf(throughput, sizeof(throughput), "%.1f", result.megabytesPerSecond);
             }
-            std::printf("| %-34s | %10zu | %10.2f | %10.2f | %10.2f | %10.2f | %12.0f | %10s |\n",
-                        result.name.c_str(), result.calls, result.meanUs, result.p50Us, result.p90Us, result.p99Us,
-                        result.callsPerSecond, throughput);
+            std::printf("| %-34s | %10zu | %10.2f | %10.2f | %10.2f | %10.2f | %12.0f | %10s |\n", result.name.c_str(),
+                        result.calls, result.meanUs, result.p50Us, result.p90Us, result.p99Us, result.callsPerSecond,
+                        throughput);
         }
     }
 
@@ -378,11 +425,12 @@ namespace
         {
             const Result& result = results[index];
             char line[512];
-            std::snprintf(line, sizeof(line),
-                          "    {\"case\": \"%s\", \"calls\": %zu, \"mean_us\": %.3f, \"p50_us\": %.3f, "
-                          "\"p90_us\": %.3f, \"p99_us\": %.3f, \"calls_per_second\": %.1f, \"mb_per_second\": %.1f}%s\n",
-                          result.name.c_str(), result.calls, result.meanUs, result.p50Us, result.p90Us, result.p99Us,
-                          result.callsPerSecond, result.megabytesPerSecond, (index + 1U < results.size()) ? "," : "");
+            std::snprintf(
+                line, sizeof(line),
+                "    {\"case\": \"%s\", \"calls\": %zu, \"mean_us\": %.3f, \"p50_us\": %.3f, "
+                "\"p90_us\": %.3f, \"p99_us\": %.3f, \"calls_per_second\": %.1f, \"mb_per_second\": %.1f}%s\n",
+                result.name.c_str(), result.calls, result.meanUs, result.p50Us, result.p90Us, result.p99Us,
+                result.callsPerSecond, result.megabytesPerSecond, (index + 1U < results.size()) ? "," : "");
             file << line;
         }
         file << "  ]\n}\n";
@@ -396,8 +444,7 @@ namespace
         const std::string heapName = "mpcabi-bench-" + suffix + "-heap";
         mpcabi::test::ChildProcess server{self, {"--server", endpoint, heapName}};
 
-        const Budget latency{quick ? std::chrono::milliseconds{150} : std::chrono::milliseconds{1500}, 20U,
-                             1000000U};
+        const Budget latency{quick ? std::chrono::milliseconds{150} : std::chrono::milliseconds{1500}, 20U, 1000000U};
         const Budget slow{quick ? std::chrono::milliseconds{150} : std::chrono::milliseconds{1500}, 5U, 100000U};
 
         std::printf("mpcabi %s, %s, %s, %s build, %u hardware threads\n\n", MPCABI_VERSION_STRING,
@@ -405,41 +452,40 @@ namespace
 
         std::vector<Result> results{};
         {
-            Rpc::Remote remote =
-                retryUntil(std::chrono::seconds{10}, [&]() { return Rpc::connect(endpoint.c_str(), mpcabi::UseTypes<>{}); });
-            mpcabi::heap::ClientHeap heap =
-                retryUntil(std::chrono::seconds{10}, [&]() { return mpcabi::heap::ClientHeap{heapName.c_str()}; });
+            // connect waits for the server, which creates the heap before its Server.
+            rpc::Client client = rpc::connect(endpoint.c_str());
+            const mpcabi::heap::ClientHeap heap{heapName.c_str()};
 
-            const Noop noop = remote.get<Noop>("noop");
-            const Add add = remote.get<Add>("add");
-            const HeapAllocate heapAllocate = remote.get<HeapAllocate>("heap_allocate");
-            const HeapFree heapFree = remote.get<HeapFree>("heap_free");
-            const SumHeap sumHeap = remote.get<SumHeap>("sum_heap");
-            const CallBack callBack = remote.get<CallBack>("call_back");
+            const Noop noop = client.get<Noop>("noop");
+            const Add add = client.get<Add>("add");
+            const HeapAllocate heapAllocate = client.get<HeapAllocate>("heap_allocate");
+            const HeapFree heapFree = client.get<HeapFree>("heap_free");
+            const SumHeap sumHeap = client.get<SumHeap>("sum_heap");
+            const CallBack callBack = client.get<CallBack>("call_back");
 
             Add volatile directAdd = &bench_add;
             int sink = 0;
-            results.push_back(measure("in-process call (reference)", latency, 1000U, 0U,
-                                      [&]() { sink += directAdd(sink, 1); }));
+            results.push_back(
+                measure("in-process call (reference)", latency, 1000U, 0U, [&]() { sink += directAdd(sink, 1); }));
             results.push_back(measure("noop()", latency, 1U, 0U, [&]() { noop(); }));
             results.push_back(measure("add(int, int)", latency, 1U, 0U, [&]() { sink = add(sink, 1); }));
 
-            for (const std::size_t bytes : {std::size_t{64U}, std::size_t{1024U}, std::size_t{16384U},
-                                            std::size_t{32768U}})
+            for (const std::size_t bytes :
+                 {std::size_t{64U}, std::size_t{1024U}, std::size_t{16384U}, std::size_t{32768U}})
             {
                 std::vector<unsigned char> buffer(bytes, static_cast<unsigned char>(1U));
                 results.push_back(measure("copy in " + formatBytes(bytes), latency, 1U, bytes,
-                                          [&]() { sink += static_cast<int>(remoteSumStack(remote, buffer) & 1U); }));
+                                          [&]() { sink += static_cast<int>(remoteSumStack(client, buffer) & 1U); }));
             }
-            for (const std::size_t bytes : {std::size_t{64U}, std::size_t{1024U}, std::size_t{16384U},
-                                            std::size_t{32768U}})
+            for (const std::size_t bytes :
+                 {std::size_t{64U}, std::size_t{1024U}, std::size_t{16384U}, std::size_t{32768U}})
             {
                 std::vector<unsigned char> buffer(bytes, static_cast<unsigned char>(0U));
                 results.push_back(measure("copy out " + formatBytes(bytes), latency, 1U, bytes,
-                                          [&]() { remoteFillStack(remote, buffer, static_cast<unsigned char>(7U)); }));
+                                          [&]() { remoteFillStack(client, buffer, static_cast<unsigned char>(7U)); }));
             }
-            for (const std::size_t bytes : {std::size_t{4096U}, std::size_t{65536U}, std::size_t{1U} << 20U,
-                                            std::size_t{16U} << 20U})
+            for (const std::size_t bytes :
+                 {std::size_t{4096U}, std::size_t{65536U}, std::size_t{1U} << 20U, std::size_t{16U} << 20U})
             {
                 unsigned char* const shared = heapAllocate(bytes);
                 if (shared == nullptr)
@@ -456,12 +502,8 @@ namespace
                 heapFree(shared);
             }
 
-            auto callback = remote.registerCallbackWithGuard<Callback>(
-                "bench.Callback", [](mpcabi::CallbackCall& call, const int value) noexcept
-                {
-                    static_cast<void>(call);
-                    return value + 1;
-                });
+            rpc::CallbackGuard<Callback> callback = client.registerCallbackWithGuard<Callback>(
+                "bench.Callback", [](rpc::CallbackCall&, const int value) { return value + 1; });
             const Callback callbackPointer = callback.get();
             results.push_back(measure("call + nested callback", latency, 1U, 0U,
                                       [&]() { sink = callBack(callbackPointer, sink) & 0xFF; }));
@@ -470,49 +512,52 @@ namespace
             results.push_back(measure("connect + disconnect", slow, 1U, 0U,
                                       [&]()
                                       {
-                                          Rpc::Remote extra = Rpc::connect(endpoint.c_str(), mpcabi::UseTypes<>{});
+                                          const rpc::Client extra = rpc::connect(endpoint.c_str());
                                           static_cast<void>(extra);
                                       }));
 
             for (const unsigned threads : {1U, 2U, 4U, 8U})
             {
-                const std::chrono::milliseconds window = latency.duration;
-                std::atomic<std::uint64_t> total{0U};
-                std::vector<std::thread> workers{};
-                const Clock::time_point start = Clock::now();
-                for (unsigned index = 0U; index < threads; ++index)
-                {
-                    // Each thread uses its own connection. ManualCall is used instead of get<Add>() because the
-                    // get<>() trampoline is shared by every Remote with the same signature in this version.
-                    workers.emplace_back(
-                        [&]()
-                        {
-                            Rpc::Remote own = Rpc::connect(endpoint.c_str(), mpcabi::UseTypes<>{});
-                            std::uint64_t calls = 0U;
-                            int value = 0;
-                            const Clock::time_point stop = Clock::now() + window;
-                            while (Clock::now() < stop)
-                            {
-                                mpcabi::ManualCall<int> call{own.runtime(), "add"};
-                                value = call.invoke(value, 1);
-                                ++calls;
-                            }
-                            total.fetch_add(calls, std::memory_order_relaxed);
-                        });
-                }
-                for (std::thread& worker : workers)
-                {
-                    worker.join();
-                }
-                const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
-                Result result{};
-                result.name = std::to_string(threads) + " sessions in parallel, add()";
-                result.calls = static_cast<std::size_t>(total.load());
-                result.callsPerSecond = static_cast<double>(result.calls) / seconds;
-                results.push_back(result);
+                // Each thread calls through a connection of its own.
+                results.push_back(measureParallel(std::to_string(threads) + " sessions in parallel, add()", threads,
+                                                  latency.duration,
+                                                  [&](const std::chrono::milliseconds window)
+                                                  {
+                                                      rpc::Client own = rpc::connect(endpoint.c_str());
+                                                      const Add ownAdd = own.get<Add>("add");
+                                                      std::uint64_t calls = 0U;
+                                                      int value = 0;
+                                                      const Clock::time_point stop = Clock::now() + window;
+                                                      while (Clock::now() < stop)
+                                                      {
+                                                          value = ownAdd(value, 1);
+                                                          ++calls;
+                                                      }
+                                                      return calls;
+                                                  }));
             }
+            for (const unsigned threads : {1U, 2U, 4U, 8U})
+            {
+                // Every thread calls through the function pointer of the one Client; each gets a link and a server
+                // thread.
+                results.push_back(measureParallel(std::to_string(threads) + " threads on one connection, add()",
+                                                  threads, latency.duration,
+                                                  [&](const std::chrono::milliseconds window)
+                                                  {
+                                                      std::uint64_t calls = 0U;
+                                                      int value = 0;
+                                                      const Clock::time_point stop = Clock::now() + window;
+                                                      while (Clock::now() < stop)
+                                                      {
+                                                          value = add(value, 1);
+                                                          ++calls;
+                                                      }
+                                                      return calls;
+                                                  }));
+            }
+            results.push_back(measureFirstCalls("first call on a new thread", slow, [&]() { sink = add(sink, 1); }));
 
-            const Shutdown shutdown = remote.get<Shutdown>("shutdown");
+            const Shutdown shutdown = client.get<Shutdown>("shutdown");
             shutdown();
             if (sink == 42)
             {

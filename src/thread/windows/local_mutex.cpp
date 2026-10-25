@@ -1,18 +1,15 @@
 // Copyright (c) fplu
 // SPDX-License-Identifier: MIT
 
-/// \file
-/// \brief Windows implementation of LocalMutex.
-
 #include <exception>
 #include <mpcabi/os/error.hpp>
 #include <mpcabi/thread/local_mutex.hpp>
 #include <new>
-
 #include <windows.h>
 
 namespace mpcabi::thread
 {
+    MPCABI_BEGIN_NAMESPACE
 
     struct LocalMutex::Native final
     {
@@ -54,4 +51,5 @@ namespace mpcabi::thread
         ::LeaveCriticalSection(&native_->section);
     }
 
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::thread

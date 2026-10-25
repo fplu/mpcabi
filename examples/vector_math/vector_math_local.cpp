@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 #include "vector_math.hpp"
-
 #include "vector_math_engine.hpp"
 
 namespace vector_math
@@ -18,9 +17,7 @@ namespace vector_math
         engine::shutdown();
     }
 
-    void request_server_shutdown() noexcept
-    {
-    }
+    void request_server_shutdown() noexcept {}
 
     VectorFile open_vector(const char* const path)
     {
@@ -37,10 +34,12 @@ namespace vector_math
         return engine::length(file);
     }
 
+    //! [local]
     std::uint32_t get_at(const VectorFile file, const std::size_t index)
     {
         return engine::get_at(file, index);
     }
+    //! [local]
 
     const std::uint32_t* load_range(const VectorFile file, const std::size_t offset, const std::size_t count)
     {

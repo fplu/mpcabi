@@ -4,11 +4,8 @@
 #pragma once
 
 /// \file
-/// \brief Convenience umbrella for the public C++ mpcabi API.
-///
-/// Most users should include <mpcabi/rpc.hpp>. Include <mpcabi/heap.hpp>
-/// only when sharing raw pointers through a fixed-address heap. This header
-/// includes the supported C++ layers and version macros.
+/// Every C++ layer of mpcabi and the version macros. Most programs need only <mpcabi/rpc.hpp>, and <mpcabi/heap.hpp>
+/// to pass raw pointers through a heap.
 
 #include <mpcabi/heap.hpp>
 #include <mpcabi/os.hpp>

@@ -1,28 +1,48 @@
 // Copyright (c) fplu
 // SPDX-License-Identifier: MIT
 
-/// \file
-/// \brief POSIX implementation of ManualResetEvent.
-
 #include <exception>
 #include <mpcabi/os/event.hpp>
-#include <mpcabi/thread/shared_sync.hpp>
+#include <mpcabi/thread/error.hpp>
 #include <pthread.h>
 
 namespace mpcabi::os
 {
+    MPCABI_BEGIN_NAMESPACE
 
-    /// POSIX implementation backed by a configured pthread mutex and condition variable.
+    /// A pthread mutex and condition variable. The destructor destroys what the constructor initialized, so a
+    /// replaced event (move assignment) and a constructor that throws halfway release exactly that.
     struct ManualResetEvent::Impl final
     {
-        /// Mutex protecting the signaled state.
+        Impl() noexcept : mutex{}, condition{}, signaled{false}, mutexReady{false}, conditionReady{false} {}
+
+        ~Impl()
+        {
+            if (conditionReady)
+            {
+                static_cast<void>(::pthread_cond_destroy(&condition));
+            }
+            if (mutexReady)
+            {
+                static_cast<void>(::pthread_mutex_destroy(&mutex));
+            }
+        }
+
+        Impl(const Impl&) = delete;
+        Impl& operator=(const Impl&) = delete;
+
+        /// Guards `signaled`.
         pthread_mutex_t mutex;
 
-        /// Condition variable used by waiters.
         pthread_cond_t condition;
 
-        /// True when the event is signaled.
         bool signaled;
+
+        /// pthread_mutex_init succeeded.
+        bool mutexReady;
+
+        /// pthread_cond_init succeeded.
+        bool conditionReady;
     };
 
     ManualResetEvent::ManualResetEvent(const bool initiallySignaled) : impl_{std::make_unique<Impl>()}
@@ -32,55 +52,47 @@ namespace mpcabi::os
         {
             throw mpcabi::thread::SharedSyncError{"pthread_mutexattr_init failed"};
         }
-        if (::pthread_mutexattr_setprotocol(&mutexAttributes, PTHREAD_PRIO_INHERIT) != 0)
+#if MPCABI_POSIX_PRIORITY_INHERITANCE
+        // Priority inheritance is best effort: a platform that refuses it gets a plain mutex.
+        const bool inherit = ::pthread_mutexattr_setprotocol(&mutexAttributes, PTHREAD_PRIO_INHERIT) == 0;
+#else
+        const bool inherit = false;
+#endif
+        int result = ::pthread_mutex_init(&impl_->mutex, &mutexAttributes);
+        if ((result != 0) && inherit && (::pthread_mutexattr_setprotocol(&mutexAttributes, PTHREAD_PRIO_NONE) == 0))
         {
-            static_cast<void>(::pthread_mutexattr_destroy(&mutexAttributes));
-            throw mpcabi::thread::SharedSyncError{"pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT) failed"};
+            result = ::pthread_mutex_init(&impl_->mutex, &mutexAttributes);
         }
-        if (::pthread_mutex_init(&impl_->mutex, &mutexAttributes) != 0)
+        if (result != 0)
         {
             static_cast<void>(::pthread_mutexattr_destroy(&mutexAttributes));
             throw mpcabi::thread::SharedSyncError{"pthread_mutex_init failed"};
         }
+        impl_->mutexReady = true;
         if (::pthread_mutexattr_destroy(&mutexAttributes) != 0)
         {
-            static_cast<void>(::pthread_mutex_destroy(&impl_->mutex));
-            impl_.reset();
             throw mpcabi::thread::SharedSyncError{"pthread_mutexattr_destroy failed"};
         }
 
         pthread_condattr_t conditionAttributes{};
         if (::pthread_condattr_init(&conditionAttributes) != 0)
         {
-            static_cast<void>(::pthread_mutex_destroy(&impl_->mutex));
-            impl_.reset();
             throw mpcabi::thread::SharedSyncError{"pthread_condattr_init failed"};
         }
         if (::pthread_cond_init(&impl_->condition, &conditionAttributes) != 0)
         {
             static_cast<void>(::pthread_condattr_destroy(&conditionAttributes));
-            static_cast<void>(::pthread_mutex_destroy(&impl_->mutex));
-            impl_.reset();
             throw mpcabi::thread::SharedSyncError{"pthread_cond_init failed"};
         }
+        impl_->conditionReady = true;
         if (::pthread_condattr_destroy(&conditionAttributes) != 0)
         {
-            static_cast<void>(::pthread_cond_destroy(&impl_->condition));
-            static_cast<void>(::pthread_mutex_destroy(&impl_->mutex));
-            impl_.reset();
             throw mpcabi::thread::SharedSyncError{"pthread_condattr_destroy failed"};
         }
         impl_->signaled = initiallySignaled;
     }
 
-    ManualResetEvent::~ManualResetEvent()
-    {
-        if (impl_ != nullptr)
-        {
-            static_cast<void>(::pthread_cond_destroy(&impl_->condition));
-            static_cast<void>(::pthread_mutex_destroy(&impl_->mutex));
-        }
-    }
+    ManualResetEvent::~ManualResetEvent() = default;
 
     ManualResetEvent::ManualResetEvent(ManualResetEvent&& other) noexcept = default;
 
@@ -135,4 +147,5 @@ namespace mpcabi::os
         }
     }
 
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::os

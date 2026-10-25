@@ -1,26 +1,35 @@
 // Copyright (c) fplu
 // SPDX-License-Identifier: MIT
 
-/// \file
-/// \brief Implements event.cpp.
-
+#include <exception>
 #include <mpcabi/os/error.hpp>
 #include <mpcabi/os/event.hpp>
-
-#include <exception>
 #include <windows.h>
 
 namespace mpcabi::os
 {
+    MPCABI_BEGIN_NAMESPACE
 
-    /// Windows implementation backed by a manual-reset event handle.
+    /// A manual-reset event. The destructor closes the handle, so a replaced event (move assignment) releases it.
     struct ManualResetEvent::Impl final
     {
-        /// Native Windows event handle.
+        Impl() noexcept : handle{nullptr} {}
+
+        ~Impl()
+        {
+            if (handle != nullptr)
+            {
+                static_cast<void>(::CloseHandle(handle));
+            }
+        }
+
+        Impl(const Impl&) = delete;
+        Impl& operator=(const Impl&) = delete;
+
+        /// Null until CreateEventA succeeded.
         HANDLE handle;
     };
 
-    /// \brief Implements ManualResetEvent::ManualResetEvent.
     ManualResetEvent::ManualResetEvent(const bool initiallySignaled) : impl_{std::make_unique<Impl>()}
     {
         impl_->handle = ::CreateEventA(nullptr, TRUE, initiallySignaled ? TRUE : FALSE, nullptr);
@@ -30,22 +39,12 @@ namespace mpcabi::os
         }
     }
 
-    /// \brief Implements ManualResetEvent::ManualResetEvent.
-    ManualResetEvent::~ManualResetEvent()
-    {
-        if ((impl_ != nullptr) && (impl_->handle != nullptr))
-        {
-            static_cast<void>(::CloseHandle(impl_->handle));
-        }
-    }
+    ManualResetEvent::~ManualResetEvent() = default;
 
-    /// \brief Implements ManualResetEvent::ManualResetEvent.
     ManualResetEvent::ManualResetEvent(ManualResetEvent&& other) noexcept = default;
 
-    /// \brief Implements ManualResetEvent assignment operator.
     ManualResetEvent& ManualResetEvent::operator=(ManualResetEvent&& other) noexcept = default;
 
-    /// \brief Implements set.
     void ManualResetEvent::set() noexcept
     {
         if (::SetEvent(impl_->handle) == FALSE)
@@ -54,7 +53,6 @@ namespace mpcabi::os
         }
     }
 
-    /// \brief Implements reset.
     void ManualResetEvent::reset() noexcept
     {
         if (::ResetEvent(impl_->handle) == FALSE)
@@ -63,7 +61,6 @@ namespace mpcabi::os
         }
     }
 
-    /// \brief Implements wait.
     void ManualResetEvent::wait() noexcept
     {
         const DWORD result = ::WaitForSingleObject(impl_->handle, INFINITE);
@@ -73,4 +70,5 @@ namespace mpcabi::os
         }
     }
 
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::os

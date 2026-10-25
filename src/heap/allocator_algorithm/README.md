@@ -1,211 +1,89 @@
-# Shared-heap allocator algorithm boundary
+# Shared-heap allocator
 
-This directory is the root of the shared-heap allocation algorithm.
+The allocator manages the blocks inside one mapped segment of a shared heap. It is a TLSF-style allocator: 16
+first-level size classes, four second-level subdivisions each, bitmaps of the non-empty classes, one free list per
+class, block splitting and coalescing of neighbors. The code lives in `src/heap/shared_heap.cpp`; under
+`include/mpcabi/heap/detail/`, `shared_structs.hpp` holds the shared layout and `layout_access.hpp` turns segment
+offsets into headers.
 
-## Disclaimer
+## Layers
 
-The current TLSF-style allocator implementation is a compact, reviewable implementation scaffold for the `mpcabi` shared-heap contract. It is not claimed to be a proven upstream TLSF implementation, a certified allocator, or a drop-in replacement for a formally reviewed allocator.
-
-A project may replace the allocator algorithm with its own implementation, including a vendored and reviewed TLSF implementation, as long as the replacement preserves the input/output contract documented below.
-
-## Allocator role
-
-The allocator owns only the layout inside one already-mapped shared-memory heap segment. It does not create shared memory, map virtual addresses, install fault handlers, open peer heaps, or synchronize by itself. Those responsibilities belong to the surrounding layers:
-
+<!-- diagram -->
 ```text
-mpcabi::os::SharedMemory             creates/maps shared objects
-mpcabi::os::VirtualAddressWindow     reserves or probes fixed virtual address windows
-mpcabi::thread::SharedPriorityMutexRef serializes allocator mutation across processes
-mpcabi::heap::SharedHeap             maps control/segments and calls the allocator
-allocator algorithm                  manages blocks inside one segment
+mpcabi::os::SharedMemory, os::VirtualAddressWindow   create, map and reserve the heap's objects and window
+mpcabi::heap::detail::HeapRegistration               maps every segment of a heap in a process
+mpcabi::thread::SharedMutexRef                       the heap lock, which serializes allocation and free
+mpcabi::heap::SharedHeap                             maps segments, grows the heap and calls the allocator
+allocator                                            manages the blocks of one segment
 ```
 
-## Stable input/output contract
+The allocator creates no shared memory, maps nothing, takes no lock and makes no system call. Allocation and free run
+only while SharedHeap holds the heap lock, and only on a segment this process has mapped.
 
-The allocator is called only while the owning `SharedHeap` holds the process-shared heap mutex.
+## Segment layout
 
-### Segment initialization
-
-Input:
-
+<!-- diagram -->
 ```text
-segmentBase      writable pointer to the mapped segment bytes in this process
-segmentBytes     total mapped segment byte size
-segmentIndex     logical segment index inside the heap
+offset 0                         segment header (624 bytes): magic, index, size, pages, first block offset, bitmaps,
+                                 free-list heads
+offset FirstBlockOffset (624)    first block header (64 bytes), then its payload
+...                              block header, payload, block header, payload, ... up to the segment end
 ```
 
-Preconditions:
+- Blocks tile the segment from FirstBlockOffset to its end. Each block header holds the payload size, the offsets of
+  the previous and next block, the free flag and, for a free block, the offsets of its neighbors in its free list.
+- Shared metadata stores segment offsets, never process-local pointers, so a segment works at any address. Offset 0
+  means none.
+- FirstBlockOffset, the header size and every payload size are multiples of DefaultAlignment (16), so every payload is
+  16-byte aligned on every platform. static_asserts in `shared_structs.hpp` tie these values together.
 
-```text
-segmentBase != nullptr
-segmentBytes >= minimum segment size
-segmentBytes is fixed for the lifetime of the segment
-caller holds the heap mutex
-```
+## Operations
 
-Output:
+| Operation | Input | Result |
+|---|---|---|
+| Initialize | a new segment, its size and index | the header and one free block covering the rest |
+| Allocate | a size, rounded up to DefaultAlignment by SharedHeap | the first free block large enough, from the size class of the request up, split when the rest holds a header and more than 16 bytes; null when none fits |
+| Free | a payload pointer | the block, merged with free neighbors, back in the free list of its size |
 
-```text
-segment header is initialized
-one free block covers the usable payload range
-free-list metadata is initialized
-all stored addresses are segment-relative offsets, never process-local pointers
-```
+An allocation never spans segments. When no mapped segment has room, the allocator returns null and SharedHeap decides
+whether the owner adds a segment.
 
-Failure model:
+## Metadata validation
 
-```text
-no runtime failure after input validation by SharedHeap
-invalid input is a programming error handled by the caller before entry
-```
+Every process that maps a heap can write its segments, so the allocator validates its own metadata and never a
+caller's payload. Each operation reads every shared field it uses once into a local, checks the local against the
+geometry this process validated when it opened the heap, and uses only the local afterwards.
 
-### Allocation
+| What | Checks |
+|---|---|
+| Segment header | magic, index, size equal to the heap's segment size, first block offset equal to FirstBlockOffset |
+| Every block offset read | at least FirstBlockOffset, room for a whole header before the segment end, a multiple of 16 |
+| Every block read | block magic, payload inside the segment, next offset at the block's end (zero only for the last block), previous offset zero only for the first block and before the block otherwise |
+| Free lists | a listed block is free and of the list's size class; before a list changes, the neighbors link back and a block without a previous one heads its list |
+| Block chain | a neighbor that free merges or that a split moves links back to the block |
 
-Input:
+One step budget per operation, the segment size divided by the 64-byte header, bounds every walk. A segment holds
+fewer blocks than that, so running out means the links form a loop.
 
-```text
-segmentBase       writable pointer to one mapped segment in this process
-requestBytes      requested payload byte count, already normalized by SharedHeap
-alignment         required alignment, currently mpcabi::heap::DefaultAlignment
-```
+When a check fails while malloc, calloc or free holds the heap lock, the heap is retired for every process: the lock is
+poisoned, the call reports ProtocolMismatch naming the segment, offset and check, and every later call reports
+Abandoned.
 
-Preconditions:
+free reports a pointer with no block header before it, or the payload of a block that is free already, as
+InvalidArgument and changes nothing; a merged block's absorbed header loses its magic, so a stale pointer into it is
+noticed too. Any other pointer that is not a live allocation is undefined behavior.
 
-```text
-segmentBase points to a segment initialized by this allocator contract
-requestBytes > 0
-alignment is a power of two
-alignment <= DefaultAlignment unless the public API is extended
-caller holds the heap mutex
-```
+`SharedHeap::checkInvariants()` and the recovery after a lock owner died run the same checks over the whole segment:
+the block chain, the free lists against it, the bitmaps against the lists, no two adjacent free blocks, and aligned
+block headers, payloads and sizes.
 
-Output on success:
+## Replacing the algorithm
 
-```text
-returns a process-local pointer to usable payload bytes
-returned pointer belongs to segmentBase
-returned pointer is aligned to alignment
-returned block stores enough payload for requestBytes
-allocator metadata remains segment-relative and relocatable
-```
+A replacement must keep these properties:
 
-Output on exhaustion:
-
-```text
-returns nullptr
-segment state remains valid
-caller may try another mapped segment or grow the logical heap
-```
-
-Failure model:
-
-```text
-no exceptions
-no OS calls
-no dynamic allocation
-no blocking
-```
-
-### Free
-
-Input:
-
-```text
-segmentBase       writable pointer to one mapped segment in this process
-payloadPointer    pointer previously returned by allocation from this segment
-```
-
-Preconditions:
-
-```text
-payloadPointer == nullptr is accepted as a no-op at the SharedHeap layer
-non-null payloadPointer must belong to the segment
-caller holds the heap mutex
-```
-
-Output:
-
-```text
-block is marked free
-adjacent free blocks are coalesced
-free-list metadata is updated
-segment remains usable for future allocation
-```
-
-Failure model:
-
-```text
-no exceptions
-no OS calls
-no dynamic allocation
-no blocking
-invalid pointer input is undefined behavior for the allocator algorithm and must be rejected by SharedHeap where possible
-```
-
-## Replaceability requirements
-
-A replacement allocator must preserve these properties:
-
-```text
-1. Store no process-local pointer in shared metadata.
-2. Use only segment-relative offsets in shared metadata.
-3. Require no dynamic memory from the host process heap.
-4. Require no OS call from allocate/free.
-5. Require no synchronization primitive internally.
-6. Work when the same segment is mapped at different addresses in different processes.
-7. Return nullptr on exhaustion instead of growing by itself.
-8. Leave segment state valid after allocation exhaustion.
-9. Support coalescing or another bounded-fragmentation strategy suitable for long-lived shared heaps.
-```
-
-The public heap API is intentionally narrower than the algorithm. The stable external boundary is:
-
-```cpp
-void* mpcabi::heap::SharedHeap::malloc(std::size_t bytes);
-void* mpcabi::heap::SharedHeap::calloc(std::size_t count, std::size_t bytes);
-void  mpcabi::heap::SharedHeap::free(void* pointer) noexcept;
-```
-
-The C ABI boundary is:
-
-```c
-void* mpcabi_heap_malloc(struct mpcabi_heap_handle* heap, size_t bytes);
-void* mpcabi_heap_calloc(struct mpcabi_heap_handle* heap, size_t count, size_t bytes);
-void  mpcabi_heap_free(struct mpcabi_heap_handle* heap, void* pointer);
-```
-
-## Current algorithm shape
-
-The current implementation is TLSF-style rather than a verbatim upstream TLSF copy:
-
-```text
-first-level size classes
-second-level subdivisions
-bitmaps for non-empty classes
-per-class free lists
-block splitting
-neighbor coalescing
-```
-
-It is deliberately isolated behind the contract above so it can be replaced without changing the RPC, C ABI facade, OS mapping, or C++ allocator layers.
-
-## Pointer-mode independence
-
-The allocator algorithm is deliberately independent from interprocess mapping policy. It receives a local mapping address only as temporary execution input. It must write shared metadata as segment-local numeric positions, never as raw process-local pointers. Fixed-address mapping and invalid-pointer fault handling belong to the heap directory and OS mapping layers, not to this allocator algorithm.
-
-## Container interaction
-
-When the allocator needs more bytes than the currently mapped segment can provide, it returns `nullptr`. It does not commit pages, create shared-memory objects, or map address ranges. The owning `SharedHeap` container then decides whether another segment already exists, whether the logical heap may grow, and whether a fixed-address raw-pointer mapping must be committed before retrying allocation.
-
-For raw-pointer mode, the container owns this sequence:
-
-```text
-allocator reports exhaustion
-    -> container selects or creates the next segment id
-    -> container publishes compact segment metadata in the heap control header
-    -> container maps/commits the segment range in shared memory
-    -> allocator initializes the segment header at the first page of the segment
-    -> allocator retries allocation inside the mapped segment
-```
-
-The first allocator-controlled byte is the segment header at the first page of the committed segment. The heap control header, heap-window registry, shared-memory object naming scheme, page ownership, and fault resolution metadata are outside the allocator algorithm.
+1. Shared metadata holds segment offsets only, and stays inside the segment.
+2. No allocation from the process heap, no system call and no lock of its own.
+3. Every value read from shared memory is validated before it is used, with bounded walks.
+4. Null on exhaustion, with the segment still valid; growth is SharedHeap's decision.
+5. Payloads aligned to DefaultAlignment.
+6. Coalescing or another way to bound fragmentation over a long-lived heap.

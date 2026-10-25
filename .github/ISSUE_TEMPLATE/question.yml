@@ -1,0 +1,18 @@
+name: Question
+description: Ask how to do something with mpcabi.
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: The documentation home, the FAQ and the troubleshooting page answer many questions.
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: The mpcabi version, the operating system, and the code you tried.

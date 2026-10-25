@@ -2,67 +2,75 @@
 // SPDX-License-Identifier: MIT
 
 /// \file
-/// \brief Advanced support API used by mpcabi.
+/// Reserved address ranges that fixed-address shared-memory views replace.
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <mpcabi/config.hpp>
 
 namespace mpcabi::os
 {
+    MPCABI_BEGIN_NAMESPACE
 
-    /// Owns a reserved virtual-address window.
-    class VirtualAddressWindow final
+    /// Owns a reserved range of this process's address space. SharedMemory's fixed-address factories and
+    /// mapSharedMemoryAtNoThrow replace parts of it with views; closing those views gives the parts back, so the
+    /// window owns its whole range until it is destroyed.
+    ///
+    /// The reservation, like a range that a view gives back, is inaccessible and not charged against the commit
+    /// limit. POSIX: private memory mapped with MAP_NORESERVE, which the userfaultfd backend makes read-write once it
+    /// has registered a heap's window; strict overcommit (vm.overcommit_memory = 2) ignores the flag and charges it
+    /// then. Windows: placeholders.
+    class MPCABI_API VirtualAddressWindow final
     {
       public:
-        /// Creates an empty window.
         VirtualAddressWindow() noexcept;
 
-        /// Releases the reserved window.
+        /// Releases the range. Unmap every view inside it first: Windows cannot release a range that still holds a
+        /// view, and POSIX unmaps the whole range, views included.
         ~VirtualAddressWindow() noexcept;
 
         VirtualAddressWindow(const VirtualAddressWindow&) = delete;
         VirtualAddressWindow& operator=(const VirtualAddressWindow&) = delete;
 
-        /// Moves a window.
         VirtualAddressWindow(VirtualAddressWindow&& other) noexcept;
 
-        /// Move-assigns a window.
+        /// Releases this window's range first, as the destructor does.
         VirtualAddressWindow& operator=(VirtualAddressWindow&& other) noexcept;
 
-        /// Reserves a process-local virtual address range.
-        static VirtualAddressWindow reserve(std::size_t bytes);
+        /// Reserves `bytes` anywhere. Windows: when 0 < granuleBytes < bytes, the range is split into placeholders of
+        /// `granuleBytes` (the last one may be smaller), so a view of exactly one granule replaces a placeholder
+        /// without splitting it; heaps pass their segment size. POSIX ignores `granuleBytes`. Throws os::Error.
+        static VirtualAddressWindow reserve(std::size_t bytes, std::size_t granuleBytes = 0U);
 
-        /// Reserves a process-local virtual address range at an exact address.
-        static VirtualAddressWindow reserveAt(void* requestedAddress, std::size_t bytes);
+        /// As reserve(), at exactly `requestedAddress`; a range that cannot be had fails with
+        /// ErrorKind::AddressUnavailable. Windows needs a 64 KiB aligned address.
+        static VirtualAddressWindow reserveAt(void* requestedAddress, std::size_t bytes, std::size_t granuleBytes = 0U);
 
-        /// Returns the reserved base address.
         void* base() noexcept;
 
-        /// Returns the reserved base address.
         const void* base() const noexcept;
 
-        /// Returns the reserved byte size.
         std::size_t size() const noexcept;
 
-        /// Returns true when the window owns an address reservation.
+        /// True when the window owns a range.
         bool valid() const noexcept;
 
       private:
         friend struct VirtualAddressWindowAccess;
 
-        /// Releases the reservation.
         void close() noexcept;
 
-        /// Reserved base address.
         void* base_;
 
-        /// Reserved byte size.
         std::size_t size_;
     };
 
-    /// Reports whether this platform wrapper can atomically replace reserved placeholders with shared mappings.
-    bool supportsAtomicSharedMappingReplacement() noexcept;
+    /// True when shared-memory views can replace part of a reserved range without unmapping it first (Windows
+    /// placeholders). POSIX returns false: MAP_FIXED replaces the reservation in one call, but closing the view has
+    /// to map a new reservation over the range.
+    MPCABI_API bool supportsAtomicSharedMappingReplacement() noexcept;
 
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::os

@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
+#include <fcntl.h>
 #include <stdexcept>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -41,6 +42,12 @@ namespace mpcabi::test
     } // namespace
 
     ChildProcess::ChildProcess(const std::string_view executable, const std::vector<std::string>& arguments)
+        : ChildProcess{executable, arguments, std::string{}}
+    {
+    }
+
+    ChildProcess::ChildProcess(const std::string_view executable, const std::vector<std::string>& arguments,
+                               const std::string& outputPath)
         : nativeHandle_{0U}, completed_{false}
     {
         std::vector<std::string> argumentStorage{};
@@ -58,6 +65,8 @@ namespace mpcabi::test
             argv.push_back(argument.data());
         }
         argv.push_back(nullptr);
+        // Between fork and execv the child makes system calls only, on data prepared here.
+        const char* const output = outputPath.empty() ? nullptr : outputPath.c_str();
 
         const pid_t pid = ::fork();
         if (pid < 0)
@@ -66,12 +75,19 @@ namespace mpcabi::test
         }
         if (pid == 0)
         {
+            if (output != nullptr)
+            {
+                const int descriptor = ::open(output, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                if ((descriptor < 0) || (::dup2(descriptor, STDOUT_FILENO) < 0))
+                {
+                    ::_exit(127);
+                }
+            }
             static_cast<void>(::execv(argumentStorage.front().c_str(), argv.data()));
             ::_exit(127);
         }
         nativeHandle_ = static_cast<std::uintptr_t>(pid);
     }
-
 
     ChildProcess::ChildProcess(const std::string_view executable,
                                const std::initializer_list<std::string_view> arguments)
@@ -151,6 +167,22 @@ namespace mpcabi::test
                 static_cast<void>(::kill(static_cast<pid_t>(nativeHandle_), SIGKILL));
                 static_cast<void>(waitForExit(std::chrono::milliseconds{1000}));
             }
+        }
+    }
+
+    void ChildProcess::kill() noexcept
+    {
+        if ((!completed_) && (nativeHandle_ != 0U))
+        {
+            static_cast<void>(::kill(static_cast<pid_t>(nativeHandle_), SIGKILL));
+        }
+    }
+
+    void ChildProcess::sendSignal(const int number) noexcept
+    {
+        if ((!completed_) && (nativeHandle_ != 0U))
+        {
+            static_cast<void>(::kill(static_cast<pid_t>(nativeHandle_), number));
         }
     }
 

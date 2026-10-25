@@ -1,235 +1,144 @@
 # mpcabi
 
-`mpcabi` is a C++17 shared-memory RPC bridge for building remote implementations of C-ABI-shaped APIs. It lets a client call ordinary typed function pointers while the implementation runs in another process.
+[![ci](https://github.com/fplu/mpcabi/actions/workflows/ci.yml/badge.svg)](https://github.com/fplu/mpcabi/actions/workflows/ci.yml)
 
-Use it when you want to keep a small C-style API boundary—opaque handles, scalar values, raw buffers, callbacks, and plain structs—but move the backing implementation into a separate process for isolation, supervision, or process-local resource ownership.
+mpcabi is a C++17 library for Windows and Linux that calls functions in another process on the same machine, through
+shared memory: the client calls ordinary function pointers with C-ABI-shaped signatures, and the server runs the
+functions. Use it to run a library in a process of its own, so that its crash fails your calls instead of ending your
+program, or to share one instance of it among processes. It is not a network RPC library, a sandbox or an
+authentication layer: it forwards arguments, buffers and pointers unchecked and validates only its own metadata
+([trust model](SECURITY.md#trust-model)).
 
-Payloads have two transfer paths:
+## Example
 
-- values and short-lived buffers are copied through a bounded per-call RPC stack, with optional copy-back for output buffers;
-- large or long-lived payloads can remain copy-free when allocated from a fixed-address shared heap mapped by every participating process.
+The server binds functions by name and serves them until a client calls `stop`
+([examples/minimal/server.cpp](examples/minimal/server.cpp)):
 
-The main public C++ entrypoints are:
-
-- `<mpcabi/rpc.hpp>` for typed function-pointer RPC, callbacks, custom traits, and manual stack calls;
-- `<mpcabi/heap.hpp>` for fixed-address shared heap ownership and raw-pointer payloads;
-- `<mpcabi.hpp>` as a convenience umbrella.
-
-The stable C headers are `<mpcabi/heap/c_api.h>` and `<mpcabi/c_api/error.h>`.
-
-## When to use it
-
-`mpcabi` is useful when the public API shape should stay close to a C ABI while the implementation lives out of process. Typical examples include plugin isolation, service supervision, native library sandboxing, process-local device or GPU ownership, and APIs that must expose simple function pointers instead of generated stubs.
-
-Do not treat it as a general network RPC stack. It is a local interprocess transport built around shared memory, process-shared synchronization, fixed-address heap mapping, and C++17 adapter code.
-
-## Capability matrix
-
-| Capability | How `mpcabi` supports it | Example |
-|---|---|---|
-| Scalar calls | Typed remote function pointers | `add(int, int)` |
-| Opaque handles | Handle traits / raw pointer representation | `VectorFile` |
-| Struct returns | Trivially copyable values | `VectorMetadata` |
-| Input buffers | Manual stack push or custom `IpcTypeTraits` | `sum_buffer`, `write_at` |
-| Output buffers | Stack copy-back on return | `copy_range_to_buffer` |
-| Copy-free payloads | Fixed-address shared heap | `load_range` |
-| Callbacks | Materialized callback stubs | `visit_ranges_until`, `find_first` |
-| Same public API, local or remote | One header, two implementations | `examples/vector_math` |
-
-## Minimal typed RPC
-
-Server process:
-
+<!-- snippet: examples/minimal/server.cpp#server-main -->
 ```cpp
-#include <mpcabi/rpc.hpp>
-
-#include <atomic>
-#include <chrono>
-#include <thread>
-
-namespace
-{
-    using Rpc = mpcabi::Rpc;
-
-    std::atomic<bool> stopRequested{false};
-
-    extern "C" int add(int left, int right) noexcept
-    {
-        return left + right;
-    }
-
-    extern "C" void shutdown() noexcept
-    {
-        stopRequested.store(true, std::memory_order_release);
-    }
-}
-
-int main()
-{
-    Rpc::FunctionCollection functions{};
-    functions.bind("add", &add);
-    functions.bind("shutdown", &shutdown);
-
-    Rpc::Server server{"demo.endpoint", functions};
-    while (!stopRequested.load(std::memory_order_acquire))
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds{10});
-    }
-    server.requestStop();
-}
+mpcabi::rpc::FunctionCollection functions;
+functions.bind("add", &add);
+functions.bind("stop", &stop);
+mpcabi::rpc::Server server{endpoint, functions}; // clients can connect from here on
+publish(server);                                 // stop() calls requestStop() on it
+server.run(); // returns once the server stopped and every client disconnected
 ```
 
-Client process:
+The client connects, calls `add` in the server process and stops the server
+([examples/minimal/client.cpp](examples/minimal/client.cpp)):
 
+<!-- snippet: examples/minimal/client.cpp#client-main -->
 ```cpp
-#include <mpcabi/rpc.hpp>
-
-using Add = int (*)(int, int);
-using Shutdown = void (*)(void);
-
-int main()
+try
 {
-    mpcabi::Rpc::Remote remote = mpcabi::Rpc::connect("demo.endpoint", mpcabi::UseTypes<>{});
-    Add add = remote.get<Add>("add");
-    Shutdown shutdown = remote.get<Shutdown>("shutdown");
-
-    const int answer = add(40, 2);
-    shutdown();
-    return (answer == 42) ? 0 : 1;
+    // Waits up to 10 s for the server to start.
+    mpcabi::rpc::Client client = mpcabi::rpc::connect(endpoint);
+    const auto add = client.get<int (*)(int, int)>("add");
+    const auto stop = client.get<void (*)()>("stop");
+    std::printf("40 + 2 = %d\n", add(40, 2)); // add() runs in the server process
+    stop();
+}
+catch (const mpcabi::rpc::RpcError& error)
+{
+    std::fprintf(stderr, "%s\n", error.what());
+    return 1;
 }
 ```
 
-This shows the API shape only. The compiled [`examples/readme`](examples/readme) target contains a working multiprocess variant with setup/teardown code.
+It prints:
 
-## C-ABI facade pattern
+<!-- snippet: examples/minimal/expected_output.txt -->
+```text
+40 + 2 = 42
+```
 
-The recommended larger pattern is:
+[Getting started](docs/getting-started.md) builds and runs it.
 
-1. keep one public API header with C-like types and function declarations;
-2. provide an in-process implementation for local use and tests;
-3. provide a remote implementation that connects to an `mpcabi::Rpc::Server`, resolves function pointers, registers callback stubs, and optionally opens a shared heap;
-4. compile the same client code against either implementation.
+## Features
 
-[`examples/vector_math`](examples/vector_math) demonstrates this pattern. The same `client.cpp` source calls the same `vector_math.hpp` API in local and remote modes. The remote implementation adapts path strings and short buffers through manual stack calls, returns large ranges through the shared heap, converts callbacks through registered stubs, and preserves opaque-handle and struct-return call sites.
+- Typed function pointers: `client.get<int (*)(int, int)>("add")` returns a pointer that runs `add` in the server,
+  which refuses a call whose signature fingerprint differs from the bound function's.
+  <!-- test: RpcErrors.SignatureMismatchFailsWithProtocolMismatch -->
+- Each client thread that calls gets a server thread of its own, so the calls of one client run at once.
+  <!-- test: RpcThreads.EachClientThreadKeepsAServerThreadOfItsOwn -->
+- Callbacks: the server calls functions of the client, on the client thread that waits in a call to the server, or on
+  a thread of the client outside one. <!-- test: RpcCallbacks.HandlerRunsOnTheThreadWhoseCallFiresIt -->
+  <!-- test: RpcCallbacks.KeptPointerRunsOnACallbackThreadInFiringOrder -->
+- Buffers copied into a call, and output buffers that mpcabi copies back to the caller.
+  <!-- test: RpcTraits.CopyBackReachesTheCaller -->
+- A shared heap mapped at the same address in every process, so a pointer into it means the same in each and large
+  data needs no copy. <!-- test: MultiprocessSharedHeap.ExchangesRawPointersAllocatedByBothProcesses -->
+- A waiting call sleeps in the kernel, and fails with `TransportError` when the server process dies: at once on
+  Windows, at the next liveness check on Linux, once per second by default.
+  <!-- test: TransportMultiprocess.BlockedCallFailsWhenTheServerIsKilledAndNotReaped -->
+- A C99 API for the shared heap, the last error and the library version.
+  <!-- test: SharedHeapCApi.CreateAllocateFreeClose --> <!-- test: CAbiContract.LastErrorReportsEveryCode -->
+- A static or a shared library; a C facade over the C++ client serves C programs and Python's ctypes
+  ([examples/c_facade](examples/c_facade)). <!-- test: SharedLibrary.PluginTrampolineFailureReachesTheCLastError -->
+- Limits such as the function count, the name lengths and the nesting depth are CMake options of mpcabi
+  ([limits](docs/reference/limits.md)). <!-- test: TransportNesting.DepthIsLimitedAndNamesTheOption -->
 
-## Payload model
+## Platforms
 
-`mpcabi` deliberately separates copied and copy-free payloads.
+Windows 10 version 1803 or later and Linux, on x86-64 only; tested with MSVC 14.44, GCC 13.3 and Clang 18.1, and CMake
+3.25 or later ([platforms](docs/reference/platforms.md)).
 
-Copied payloads use the per-call RPC stack. Trivially copyable values work directly. Larger or structured payloads can be pushed manually with `mpcabi::ManualCall` or encoded through custom `IpcTypeTraits`. Output buffers can be registered for copy-back so the caller sees remote writes after the call returns.
+## Performance
 
-Copy-free payloads use `mpcabi::heap::ServerHeap` and `mpcabi::heap::ClientHeap`. Raw pointers are meaningful in multiple processes only when they point into a shared heap that each process maps at the same fixed virtual address. If fixed-address mapping is unavailable, the application must fail initialization or choose a copied fallback signature.
+Mean time of one call in microseconds, measured in the client; the last row counts calls per second. Both versions ran
+on one AMD Ryzen 7 5800X, 0.17.2 (the last private release) on 2026-10-06 and 0.1.0 on 2026-10-25: Windows 11 with
+MSVC 19.44, and WSL2 Ubuntu 24.04, kernel 6.6, with GCC 13.3 and the signal fault backend unless the column names
+userfaultfd.
 
-## Libraries
+| Case | Windows 0.17.2 | Windows 0.1.0 | Linux 0.17.2 | Linux 0.1.0 | Linux 0.1.0, userfaultfd |
+|---|---:|---:|---:|---:|---:|
+| `noop()` | 15527.29 | 7.22 | 1163.94 | 60.88 | 59.25 |
+| `add(int, int)` | 15375.08 | 10.33 | 1162.49 | 59.57 | 58.40 |
+| copy 32 KiB into the call | 15494.65 | 23.52 | 1167.53 | 69.98 | 64.80 |
+| sum 16 MiB in the shared heap | 15472.76 | 4179.99 | 2733.60 | 1803.10 | 1750.56 |
+| call with one nested callback | 45839.07 | 21.38 | 2310.32 | 118.53 | 118.29 |
+| connect and disconnect | 2400.91 | 386.57 | 1147.98 | 740.47 | 730.93 |
+| `add` from 8 threads with a connection each, calls/s | 655 | 526669 | 6421 | 827718 | 872787 |
 
-- `mpcabi::os`: shared memory, events, virtual memory, and OS errors;
-- `mpcabi::thread`: thread context and process-shared synchronization;
-- `mpcabi::rpc`: header-only typed RPC;
-- `mpcabi::heap`: fixed-address shared heap and C API.
+[benchmarks/README.md](benchmarks/README.md) has the other cases, the method and how to run them.
 
-## CMake
+## Use it in your project
 
-Installed package:
+Find an installed mpcabi with CMake and link `mpcabi::rpc`
+([getting started](docs/getting-started.md#use-mpcabi-in-your-own-project) installs one):
 
+<!-- snippet: examples/minimal/CMakeLists.txt#find-package -->
 ```cmake
-find_package(mpcabi CONFIG REQUIRED)
-target_link_libraries(my_target PRIVATE mpcabi::rpc mpcabi::heap)
+if(NOT TARGET mpcabi::rpc) # mpcabi's own build defines it
+    find_package(mpcabi 0.1 CONFIG REQUIRED)
+endif()
+target_link_libraries(mpcabi_minimal_server PRIVATE mpcabi::rpc)
+target_link_libraries(mpcabi_minimal_client PRIVATE mpcabi::rpc)
 ```
 
-Vendored copy:
+Or build it with your project:
 
+<!-- illustrative -->
 ```cmake
-set(MPCABI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(MPCABI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(MPCABI_INSTALL OFF CACHE BOOL "" FORCE)
-add_subdirectory(path/to/mpcabi)
-target_link_libraries(my_target PRIVATE mpcabi::rpc mpcabi::heap)
+include(FetchContent)
+FetchContent_Declare(mpcabi GIT_REPOSITORY https://github.com/fplu/mpcabi.git GIT_TAG v0.1.0)
+FetchContent_MakeAvailable(mpcabi)
+target_link_libraries(your_target PRIVATE mpcabi::rpc)
 ```
 
-When `mpcabi` is configured as the top-level project, tests, examples, and install rules are enabled by default. When it is included through `add_subdirectory`, they default to off.
+[How to add mpcabi to a CMake project](docs/guides/cmake-integration.md) covers `add_subdirectory`, the options,
+shared builds and pkg-config.
 
-## Build and test
+## Documentation
 
-Linux, using the default `userfaultfd` fault backend:
+[The documentation](docs/README.md) starts with getting started and the sharp bits. The
+[API reference](https://fplu.github.io/mpcabi/) documents every public declaration.
 
-```bash
-cmake -S . -B build/linux -DCMAKE_BUILD_TYPE=Debug -DMPCABI_FORCE_GTEST_SHIM=ON
-cmake --build build/linux -j
-ctest --test-dir build/linux --output-on-failure
-```
+## Contributing
 
-For the Linux POSIX-signal fallback backend, configure with `-DMPCABI_LINUX_FAULT_BACKEND=signal`.
-
-Windows (Developer PowerShell for Visual Studio 2022):
-
-```powershell
-cmake -S . -B build/windows -G "Visual Studio 17 2022" -A x64 -DMPCABI_FORCE_GTEST_SHIM=ON
-cmake --build build/windows --config Debug --parallel
-ctest --test-dir build/windows -C Debug --output-on-failure --timeout 180
-```
-
-For the publication gate (Debug + Release + repeated Release tests + install + external `find_package` consumer):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\run-windows-full-tests.ps1 -SourceDir . -StressRuns 100 -CTestTimeoutSeconds 180
-```
-
-Quality targets:
-
-```bash
-cmake --build <build-dir> --target format
-cmake --build <build-dir> --target check-format
-cmake --build <build-dir> --target check-tidy
-```
-
-## Examples
-
-Compiled examples are intentionally split into two categories:
-
-- [`examples/readme`](examples/readme): small working code that mirrors the README-level API;
-- [`examples/vector_math`](examples/vector_math): a tiny 2D `uint32_t` vector-file API built twice, once as an in-process local library and once as an RPC-backed remote library.
-
-The vector-math example demonstrates the intended architecture for larger C-like APIs:
-
-- client business logic is compiled from the same `client.cpp` source in both modes;
-- both modes include the same public header, `examples/vector_math/vector_math.hpp`;
-- local mode links `vector_math_local.cpp`, while remote mode links `vector_math_remote.cpp`;
-- the public API is identical after initialization: opaque `VectorFile` handles, scalar calls, shared-heap ranges, stack-pushed input buffers, copy-back output buffers, callback visitors, predicates, and struct returns;
-- remote-only work is isolated in initialization, callback registration, and the remote binding implementation;
-- the tests run the local and remote clients against the same scenario so behavior stays aligned.
-
-Run the local example:
-
-```bash
-./build/linux/examples/vector_math/mpcabi_vector_math_local_example
-```
-
-Run the remote example in two terminals:
-
-```bash
-./build/linux/examples/vector_math/mpcabi_vector_math_remote_server demo.endpoint demo.heap
-```
-
-```bash
-./build/linux/examples/vector_math/mpcabi_vector_math_remote_client_example demo.endpoint demo.heap
-```
-
-The remote client explicitly requests demo-server shutdown after the scenario. Normal client teardown only releases the client-side connection and heap mapping.
-
-## Limitations and non-goals
-
-- `mpcabi` is for local interprocess RPC, not network RPC.
-- Raw pointers are portable across processes only when they point into the fixed-address shared heap.
-- Fixed-address mapping can fail; callers must handle that at initialization time.
-- Server-owned transport objects are tied to server lifetime.
-- Established calls are blocking; connection/setup timeouts do not make every in-flight call cancellable.
-- POSIX robust-mutex owner-death recovery is not currently provided.
-- The C ABI surface is the heap/error API. The typed RPC API is C++17.
-
-See the [documentation index](docs/README.md) for transport, callbacks, heap behavior, and platform details. The
-[synchronization model](docs/synchronization.md) is normative for listener/session state transitions, channel closure,
-lock ownership, and shutdown behavior.
+[CONTRIBUTING.md](CONTRIBUTING.md) gives the rules for changes; [SECURITY.md](SECURITY.md) says how to report a
+vulnerability.
 
 ## License
 
-MIT.
+[MIT](LICENSE).

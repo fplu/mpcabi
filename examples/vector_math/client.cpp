@@ -1,6 +1,9 @@
 // Copyright (c) fplu
 // SPDX-License-Identifier: MIT
 
+// The scenario of both vector_math clients: the same code, linked with the local or the remote implementation. The
+// remote client takes [<endpoint> <heap>].
+
 #include "vector_math.hpp"
 
 #include <array>
@@ -49,7 +52,7 @@ namespace
     void print_usage(const char* const executable) noexcept
     {
 #if defined(VECTOR_MATH_REMOTE_CLIENT)
-        std::fprintf(stderr, "usage: %s <endpoint> <heap-name>\n", executable);
+        std::fprintf(stderr, "usage: %s [<endpoint> <heap>]\n", executable);
 #else
         std::fprintf(stderr, "usage: %s\n", executable);
 #endif
@@ -58,13 +61,13 @@ namespace
     bool configure_client(const int argc, char** const argv, vector_math::ClientConfig& config) noexcept
     {
 #if defined(VECTOR_MATH_REMOTE_CLIENT)
-        if (argc != 3)
+        if ((argc != 1) && (argc != 3))
         {
             print_usage(argv[0]);
             return false;
         }
-        config.endpoint = argv[1];
-        config.heapName = argv[2];
+        config.endpoint = (argc == 3) ? argv[1] : "mpcabi.vector_math";
+        config.heapName = (argc == 3) ? argv[2] : "mpcabi.vector_math.heap";
 #else
         if (argc != 1)
         {
@@ -136,8 +139,7 @@ namespace
         std::array<std::uint32_t, 3U> output{{0U, 0U, 0U}};
         if (!check(vector_math::copy_range_to_buffer(alpha, 8U, output.data(), output.size()) == output.size(),
                    "copy_range_to_buffer count") ||
-            !check((output[0] == 7U) && (output[1] == 8U) && (output[2] == 9U),
-                   "copy_range_to_buffer values"))
+            !check((output[0] == 7U) && (output[1] == 8U) && (output[2] == 9U), "copy_range_to_buffer values"))
         {
             closeFiles();
             return EXIT_FAILURE;
@@ -145,8 +147,7 @@ namespace
 
         gVisitedSum = 0U;
         gVisitedCount = 0U;
-        if (!check(vector_math::visit_ranges_until(alpha, 5U, &accumulate_range) == 16U,
-                   "visit_ranges_until count") ||
+        if (!check(vector_math::visit_ranges_until(alpha, 5U, &accumulate_range) == 16U, "visit_ranges_until count") ||
             !check(gVisitedCount == 16U, "callback visited count") ||
             !check(gVisitedSum == 1845U, "callback visited sum"))
         {

@@ -1,8 +1,9 @@
 // Copyright (c) fplu
 // SPDX-License-Identifier: MIT
 
-/// \file
-/// \brief Public API used identically by the local and remote vector-math examples.
+// The vector_math API, the same with the local and the remote implementation: files of 32-bit values to read, write
+// and visit with callbacks. The functions throw std::invalid_argument and std::out_of_range in both modes; remote mode
+// adds mpcabi::rpc::RpcError for a call that fails in transit.
 
 #pragma once
 
@@ -12,6 +13,8 @@
 namespace vector_math
 {
     struct VectorFileOpaque;
+
+    /// An open file. Remote mode keeps the server's id of the file in its bits.
     using VectorFile = VectorFileOpaque*;
 
     using OnRange = int (*)(const std::uint32_t* values, std::size_t count);
@@ -35,14 +38,19 @@ namespace vector_math
         Predicate predicate;
     };
 
+    //! [lifetime]
+    /// Remote mode connects to the server of config.endpoint, opens its heap config.heapName and registers
+    /// config.onRange and config.predicate, the only callbacks that visit_ranges_until() and find_first() then take.
     void initialize(const ClientConfig& config);
 
-    /// Releases local/client state. In remote mode this does not stop the server process.
+    /// Required once you are done, before main() returns: remote mode closes its connection here, never in a static
+    /// destructor. Neither initialize() nor shutdown() may run while another function of this API runs.
     void shutdown() noexcept;
+    //! [lifetime]
 
-    /// Example/test harness helper for stopping the remote demo server.
-    /// It is a no-op in local mode and is not part of ordinary client teardown.
+    /// Stops the remote server; does nothing in local mode.
     void request_server_shutdown() noexcept;
+
     VectorFile open_vector(const char* path);
     void close_vector(VectorFile file) noexcept;
     std::size_t length(VectorFile file);
@@ -56,8 +64,12 @@ namespace vector_math
     void write_at(VectorFile file, std::size_t offset, const std::uint32_t* values, std::size_t count);
     std::size_t copy_range_to_buffer(VectorFile file, std::size_t offset, std::uint32_t* values, std::size_t count);
 
+    /// Rethrows what `visitor` threw once the visit stopped.
     std::size_t visit_ranges_until(VectorFile file, std::size_t chunkSize, OnRange visitor);
+
+    /// Rethrows what `predicate` threw once the search stopped.
     std::size_t find_first(VectorFile file, Predicate predicate);
+
     VectorMetadata get_metadata(VectorFile file);
     int compare_ranges(VectorFile left, std::size_t leftOffset, VectorFile right, std::size_t rightOffset,
                        std::size_t count);

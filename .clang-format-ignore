@@ -1,4 +1,3 @@
-build*/
-install*/
-third_party/
-tests/gtest_shim/
+# clang-format 18 matches each pattern against the whole path; '*' does not cross '/'.
+tests/gtest_shim/*
+tests/gtest_shim/*/*

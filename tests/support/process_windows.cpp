@@ -1,8 +1,8 @@
 #include "process.hpp"
 
 #include <cstdlib>
-#include <string_view>
 #include <stdexcept>
+#include <string_view>
 #include <windows.h>
 
 namespace mpcabi::test
@@ -62,18 +62,64 @@ namespace mpcabi::test
             }
             return static_cast<DWORD>(timeout.count());
         }
+
+        /// The process HANDLE that a ChildProcess keeps as an integer.
+        HANDLE asHandle(const std::uintptr_t handle) noexcept
+        {
+            return reinterpret_cast<HANDLE>(handle); // NOLINT(performance-no-int-to-ptr): a HANDLE, never dereferenced
+        }
     } // namespace
 
     ChildProcess::ChildProcess(const std::string_view executable, const std::vector<std::string>& arguments)
+        : ChildProcess{executable, arguments, std::string{}}
+    {
+    }
+
+    ChildProcess::ChildProcess(const std::string_view executable, const std::vector<std::string>& arguments,
+                               const std::string& outputPath)
         : nativeHandle_{0U}, completed_{false}
     {
         const std::string executablePath{executable};
         std::string commandLine = buildCommandLine(executablePath, arguments);
         STARTUPINFOA startupInfo{};
         startupInfo.cb = sizeof(startupInfo);
+        // The child inherits the output file and a duplicate of this process's stderr; a stderr handle it did not
+        // inherit would name another object there.
+        HANDLE output = INVALID_HANDLE_VALUE;
+        HANDLE error = nullptr;
+        if (!outputPath.empty())
+        {
+            SECURITY_ATTRIBUTES inherited{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+            output = ::CreateFileA(outputPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherited, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (output == INVALID_HANDLE_VALUE)
+            {
+                throw std::runtime_error{"CreateFileA failed for " + outputPath};
+            }
+            // INVALID_HANDLE_VALUE is also the pseudo-handle of this process, which must not be duplicated.
+            const HANDLE ownError = ::GetStdHandle(STD_ERROR_HANDLE);
+            if ((ownError == nullptr) || (ownError == INVALID_HANDLE_VALUE) ||
+                (::DuplicateHandle(::GetCurrentProcess(), ownError, ::GetCurrentProcess(), &error, 0U, TRUE,
+                                   DUPLICATE_SAME_ACCESS) == FALSE))
+            {
+                error = nullptr;
+            }
+            startupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startupInfo.hStdOutput = output;
+            startupInfo.hStdError = error;
+        }
         PROCESS_INFORMATION processInfo{};
-        const BOOL created = ::CreateProcessA(executablePath.c_str(), commandLine.data(), nullptr, nullptr, FALSE, 0U,
-                                              nullptr, nullptr, &startupInfo, &processInfo);
+        const BOOL created =
+            ::CreateProcessA(executablePath.c_str(), commandLine.data(), nullptr, nullptr,
+                             outputPath.empty() ? FALSE : TRUE, 0U, nullptr, nullptr, &startupInfo, &processInfo);
+        if (output != INVALID_HANDLE_VALUE)
+        {
+            static_cast<void>(::CloseHandle(output));
+        }
+        if (error != nullptr)
+        {
+            static_cast<void>(::CloseHandle(error));
+        }
         if (created == FALSE)
         {
             throw std::runtime_error{"CreateProcessA failed"};
@@ -81,7 +127,6 @@ namespace mpcabi::test
         static_cast<void>(::CloseHandle(processInfo.hThread));
         nativeHandle_ = reinterpret_cast<std::uintptr_t>(processInfo.hProcess);
     }
-
 
     ChildProcess::ChildProcess(const std::string_view executable,
                                const std::initializer_list<std::string_view> arguments)
@@ -120,8 +165,7 @@ namespace mpcabi::test
         {
             return ProcessResult{0, true};
         }
-        const DWORD waitResult =
-            ::WaitForSingleObject(reinterpret_cast<HANDLE>(nativeHandle_), toWaitMilliseconds(timeout));
+        const DWORD waitResult = ::WaitForSingleObject(asHandle(nativeHandle_), toWaitMilliseconds(timeout));
         if (waitResult == WAIT_TIMEOUT)
         {
             return ProcessResult{EXIT_FAILURE, false};
@@ -133,7 +177,7 @@ namespace mpcabi::test
             return ProcessResult{EXIT_FAILURE, true};
         }
         DWORD exitCode = 0U;
-        if (::GetExitCodeProcess(reinterpret_cast<HANDLE>(nativeHandle_), &exitCode) == FALSE)
+        if (::GetExitCodeProcess(asHandle(nativeHandle_), &exitCode) == FALSE)
         {
             exitCode = static_cast<DWORD>(EXIT_FAILURE);
         }
@@ -145,9 +189,16 @@ namespace mpcabi::test
     {
         if ((!completed_) && (nativeHandle_ != 0U))
         {
-            static_cast<void>(
-                ::TerminateProcess(reinterpret_cast<HANDLE>(nativeHandle_), static_cast<UINT>(EXIT_FAILURE)));
+            static_cast<void>(::TerminateProcess(asHandle(nativeHandle_), static_cast<UINT>(EXIT_FAILURE)));
             static_cast<void>(waitForExit(std::chrono::milliseconds{1000}));
+        }
+    }
+
+    void ChildProcess::kill() noexcept
+    {
+        if ((!completed_) && (nativeHandle_ != 0U))
+        {
+            static_cast<void>(::TerminateProcess(asHandle(nativeHandle_), static_cast<UINT>(EXIT_FAILURE)));
         }
     }
 
@@ -155,7 +206,7 @@ namespace mpcabi::test
     {
         if (nativeHandle_ != 0U)
         {
-            static_cast<void>(::CloseHandle(reinterpret_cast<HANDLE>(nativeHandle_)));
+            static_cast<void>(::CloseHandle(asHandle(nativeHandle_)));
             nativeHandle_ = 0U;
         }
         completed_ = true;

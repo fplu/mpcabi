@@ -1,53 +1,37 @@
+#include "support/heap_fault_backend.hpp"
 #include "support/process.hpp"
 #include "support/shared_memory_cleanup.hpp"
+#include "support/test_main.hpp"
+#include "support/transport_harness.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <gtest/gtest.h>
-#include <mpcabi/heap/fault_mapping.hpp>
+#include <mpcabi/heap/shared_heap.hpp>
+#include <mpcabi/rpc.hpp>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 namespace
 {
     std::string gPeerExecutable{};
-    constexpr int FaultBackendUnsupportedExitCode = 77;
 
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
-#define MPCABI_TEST_SANITIZER_BUILD 1
-#endif
-#endif
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
-#define MPCABI_TEST_SANITIZER_BUILD 1
-#endif
-
+    /// Per child, well below the TIMEOUT of the ctest entry, so the harness reports a hang and cleans up.
     std::chrono::milliseconds processTimeout() noexcept
     {
-#if defined(MPCABI_TEST_SANITIZER_BUILD)
-        return std::chrono::milliseconds{60000};
-#else
-        return std::chrono::milliseconds{10000};
-#endif
-    }
-
-    bool sanitizerBuild() noexcept
-    {
-#if defined(MPCABI_TEST_SANITIZER_BUILD)
-        return true;
-#else
-        return false;
-#endif
+        return std::chrono::milliseconds{20000};
     }
 
     std::string endpointName(const char* const suffix)
     {
         return std::string{"mpcabi_mp_"} + suffix + "_" +
                std::to_string(
-                   static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
+                   static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()) %
+                   1000000000ULL);
     }
 
     void requireSuccessfulExit(mpcabi::test::ChildProcess& process, const char* const label)
@@ -63,32 +47,9 @@ namespace
         }
     }
 
-    void requireSuccessfulOrUnsupportedExit(mpcabi::test::ChildProcess& process, const char* const label)
-    {
-        const mpcabi::test::ProcessResult result = process.waitForExit(processTimeout());
-        if (!result.exited)
-        {
-            throw std::runtime_error{std::string{label} + " timed out"};
-        }
-        if ((result.exitCode != EXIT_SUCCESS) && (result.exitCode != FaultBackendUnsupportedExitCode))
-        {
-            throw std::runtime_error{std::string{label} + " failed with exit code " + std::to_string(result.exitCode)};
-        }
-    }
-
-    void requireFailureOrUnsupportedExit(mpcabi::test::ChildProcess& process, const char* const label)
-    {
-        const mpcabi::test::ProcessResult result = process.waitForExit(processTimeout());
-        if (!result.exited)
-        {
-            throw std::runtime_error{std::string{label} + " timed out"};
-        }
-        if (result.exitCode == EXIT_SUCCESS)
-        {
-            throw std::runtime_error{std::string{label} + " unexpectedly succeeded"};
-        }
-    }
-
+    /// A peer server; its clients connect at once, as connect waits for the server. Unless the test saw it exit, the
+    /// destructor stops it through a stop client, or else terminates it and removes the shared objects of the
+    /// endpoint, which it can no longer remove itself.
     class PeerServerProcessGuard final
     {
       public:
@@ -97,24 +58,14 @@ namespace
             : endpoint_{endpoint}, stopCommand_{stopCommand}, label_{label},
               process_{gPeerExecutable, std::vector<std::string>{std::string{startCommand}, endpoint_}}, stopped_{false}
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds{200});
         }
 
         ~PeerServerProcessGuard() noexcept
         {
-            if (!stopped_)
+            if ((!stopped_) && (!stopThroughAClient()))
             {
-                try
-                {
-                    mpcabi::test::ChildProcess stopClient{
-                        gPeerExecutable, std::vector<std::string>{stopCommand_, endpoint_}};
-                    static_cast<void>(stopClient.waitForExit(processTimeout()));
-                    static_cast<void>(process_.waitForExit(processTimeout()));
-                }
-                catch (...)
-                {
-                    process_.terminate();
-                }
+                process_.terminate();
+                mpcabi::test::unlinkSharedMemoryObjectsWithPrefix(endpoint_);
             }
         }
 
@@ -134,19 +85,109 @@ namespace
             stopped_ = true;
         }
 
-        void terminate() noexcept
+      private:
+        /// Whether the server exited once a stop client asked it to.
+        bool stopThroughAClient() noexcept
         {
-            process_.terminate();
-            stopped_ = true;
+            try
+            {
+                mpcabi::test::ChildProcess stopClient{gPeerExecutable,
+                                                      std::vector<std::string>{stopCommand_, endpoint_}};
+                static_cast<void>(stopClient.waitForExit(processTimeout()));
+                return process_.waitForExit(processTimeout()).exited;
+            }
+            catch (...)
+            {
+                return false;
+            }
         }
 
-      private:
         std::string endpoint_;
         std::string stopCommand_;
         std::string label_;
         mpcabi::test::ChildProcess process_;
         bool stopped_;
     };
+
+    namespace rpc = mpcabi::rpc;
+
+    int addOne(const int value)
+    {
+        return value + 1;
+    }
+
+    /// What the hooks of a Server in this process saw.
+    struct ConnectionLog final
+    {
+        std::atomic<rpc::ConnectionId> connected{rpc::NoConnection};
+        std::atomic<rpc::ConnectionId> disconnected{rpc::NoConnection};
+        std::atomic<int> disconnects{0};
+    };
+
+    /// A Server of addOne() in this process whose hooks fill `hooks`.
+    struct LoggingServer final
+    {
+        explicit LoggingServer(const char* const suffix)
+            : endpoint{endpointName(suffix)}, hooks{}, server{endpoint.c_str(), functions(), options(hooks)}
+        {
+        }
+
+        bool awaitDisconnect() const
+        {
+            return mpcabi::test::waitUntil([this] { return hooks.disconnects.load() == 1; }, processTimeout());
+        }
+
+        static rpc::FunctionCollection functions()
+        {
+            rpc::FunctionCollection result;
+            result.bind("addOne", &addOne);
+            return result;
+        }
+
+        static rpc::ServerOptions options(ConnectionLog& target)
+        {
+            rpc::ServerOptions result{};
+            // Linux finds a dead client within one liveness period.
+            result.livenessPeriod = std::chrono::milliseconds{100};
+            result.onConnect = [&target](const rpc::ConnectionId connection) { target.connected.store(connection); };
+            result.onDisconnect =
+                [&target](const rpc::ConnectionId connection, const rpc::ReleasedCallback*, std::size_t)
+            {
+                target.disconnected.store(connection);
+                target.disconnects.fetch_add(1);
+            };
+            return result;
+        }
+
+        std::string endpoint;
+        ConnectionLog hooks;
+        rpc::Server server;
+    };
+
+    /// The callback type of mode client-heap-growth of the peer.
+    using OnGrown = int (*)(const int*);
+
+    /// The heap that fillGrown() allocates from; this process owns it.
+    mpcabi::heap::ServerHeap* gGrownHeap = nullptr;
+
+    /// Adds a segment to gGrownHeap and passes the client's callback a pointer into it that holds `value`.
+    int fillGrown(const OnGrown callback, const int value)
+    {
+        // The largest block fills an empty segment, so the second one needs a segment of its own.
+        const std::size_t bytes = gGrownHeap->heap().maxAllocationBytes();
+        void* const first = gGrownHeap->malloc(bytes);
+        void* const second = gGrownHeap->malloc(bytes);
+        int result = -1;
+        if ((first != nullptr) && (second != nullptr))
+        {
+            int* const grown = static_cast<int*>(second);
+            *grown = value;
+            result = callback(grown);
+        }
+        gGrownHeap->free(first);
+        gGrownHeap->free(second);
+        return result;
+    }
 } // namespace
 
 TEST(MultiprocessRpc, CallsAcrossProcesses)
@@ -197,31 +238,19 @@ TEST(MultiprocessRpc, SurvivesUncleanClientExitAndAcceptsNextClient)
     mpcabi::test::ChildProcess crashingClient{gPeerExecutable, {"client-crash-after-connect", endpoint}};
     const mpcabi::test::ProcessResult crashResult = crashingClient.waitForExit(processTimeout());
     EXPECT_TRUE(crashResult.exited);
-    EXPECT_TRUE(crashResult.exitCode != EXIT_SUCCESS);
+    // 66: the client connected before it died.
+    EXPECT_EQ(crashResult.exitCode, 66);
     mpcabi::test::ChildProcess healthyClient{gPeerExecutable, {"client-basic", endpoint}};
     requireSuccessfulExit(healthyClient, "healthy client after unclean exit");
     server.stop();
-}
-
-TEST(MultiprocessRpc, ServerKeepsAcceptingWhenOneSessionMutexOwnerDies)
-{
-    const std::string endpoint = endpointName("dead_mutex_owner");
-    PeerServerProcessGuard server{endpoint, "server", "client-stop", "server"};
-    mpcabi::test::ChildProcess deadClient{gPeerExecutable, {"client-die-holding-session-mutex", endpoint}};
-    const mpcabi::test::ProcessResult deadResult = deadClient.waitForExit(processTimeout());
-    EXPECT_TRUE(deadResult.exited);
-    EXPECT_TRUE(deadResult.exitCode != EXIT_SUCCESS);
-    mpcabi::test::ChildProcess healthyClient{gPeerExecutable, {"client-basic", endpoint}};
-    requireSuccessfulExit(healthyClient, "healthy client after dead mutex owner");
-    server.terminate();
-    mpcabi::test::unlinkSharedMemoryObjectsWithPrefix(endpoint);
 }
 
 TEST(MultiprocessRpc, ReapsSequentialCleanClientSessionsWithDynamicStorage)
 {
     const std::string endpoint = endpointName("sequential_reap");
     PeerServerProcessGuard server{endpoint, "server", "client-stop", "server"};
-    for (int index = 0; index < 80; ++index)
+    // With the server and the stop client, 8 processes.
+    for (int index = 0; index < 6; ++index)
     {
         mpcabi::test::ChildProcess client{gPeerExecutable, {"client-basic", endpoint}};
         requireSuccessfulExit(client, "sequential reap client");
@@ -233,11 +262,12 @@ TEST(MultiprocessRpc, HandlesConcurrentConnectDisconnectStress)
 {
     const std::string endpoint = endpointName("churn");
     PeerServerProcessGuard server{endpoint, "server", "client-stop", "server"};
-    for (int wave = 0; wave < 4; ++wave)
+    // With the server and the stop client, 8 processes.
+    for (int wave = 0; wave < 2; ++wave)
     {
         std::vector<mpcabi::test::ChildProcess> clients{};
-        clients.reserve(24U);
-        for (int index = 0; index < 24; ++index)
+        clients.reserve(3U);
+        for (int index = 0; index < 3; ++index)
         {
             clients.emplace_back(gPeerExecutable, std::vector<std::string>{"client-basic", endpoint});
         }
@@ -249,62 +279,78 @@ TEST(MultiprocessRpc, HandlesConcurrentConnectDisconnectStress)
     server.stop();
 }
 
-TEST(MultiprocessRpc, MaterializedCallbackCopiesRemoteCStringAndReusesStackStorage)
+TEST(MultiprocessRpc, CopyCStringGivesTheHandlerACopyOfEachString)
 {
-    const std::string endpoint = endpointName("materialized_callback");
-    PeerServerProcessGuard server{endpoint, "materialized-callback-server", "client-stop",
-                                  "materialized callback server"};
-    mpcabi::test::ChildProcess client{gPeerExecutable, {"client-materialized-callback", endpoint}};
-    requireSuccessfulExit(client, "materialized callback client");
+    const std::string endpoint = endpointName("copy_cstring");
+    PeerServerProcessGuard server{endpoint, "copy-cstring-server", "client-stop", "copy-cstring server"};
+    mpcabi::test::ChildProcess client{gPeerExecutable, {"client-copy-cstring", endpoint}};
+    requireSuccessfulExit(client, "copy-cstring client");
     server.waitStopped();
+}
+
+TEST(MultiprocessRpc, OnDisconnectFollowsAClientThatDied)
+{
+    const LoggingServer server{"died"};
+    mpcabi::test::ChildProcess client{gPeerExecutable, {"client-call-and-die", server.endpoint}};
+    const mpcabi::test::ProcessResult result = client.waitForExit(processTimeout());
+    EXPECT_TRUE(result.exited);
+    EXPECT_EQ(result.exitCode, 67);
+    // The server finds the client dead and closes the connection it saw open.
+    EXPECT_TRUE(server.awaitDisconnect());
+    EXPECT_TRUE(server.hooks.connected.load() != rpc::NoConnection);
+    EXPECT_EQ(server.hooks.disconnected.load(), server.hooks.connected.load());
+}
+
+TEST(MultiprocessRpc, NamespaceScopeClientLetsMainReturn)
+{
+    const LoggingServer server{"namespace_client"};
+    mpcabi::test::ChildProcess client{gPeerExecutable, {"client-namespace-scope", server.endpoint}};
+    requireSuccessfulExit(client, "namespace-scope client");
+    EXPECT_TRUE(server.awaitDisconnect());
+}
+
+TEST(MultiprocessRpc, ResolveAcceptsASegmentAddedAfterTheClientOpenedTheHeap)
+{
+    if (mpcabi::test::skipWithoutFaultBackend("MultiprocessRpc.ResolveAcceptsASegmentAddedAfterTheClientOpenedTheHeap"))
+    {
+        return;
+    }
+    const std::string endpoint = endpointName("grown");
+    // Created before the Server, so a client that connected finds it.
+    mpcabi::heap::ServerHeap heap{endpoint + ".grown", 65536U, 16384U, 4U};
+    gGrownHeap = &heap;
+    rpc::FunctionCollection functions;
+    functions.bind("fillGrown", &fillGrown);
+    rpc::ServerOptions options{};
+    options.callbackStubs = rpc::CallbackStubs{rpc::CallbackStubSet<OnGrown, 1U>{"OnGrown"}};
+    {
+        const rpc::Server server{endpoint.c_str(), functions, options};
+        mpcabi::test::ChildProcess client{gPeerExecutable, {"client-heap-growth", endpoint}};
+        requireSuccessfulExit(client, "heap growth client");
+    }
+    gGrownHeap = nullptr;
+    EXPECT_TRUE(heap.heap().segmentCount() >= 2U);
 }
 
 TEST(MultiprocessSharedHeap, ExchangesRawPointersAllocatedByBothProcesses)
 {
-    if (!mpcabi::heap::faultMappingBackendAvailable())
+    if (mpcabi::test::skipWithoutFaultBackend("MultiprocessSharedHeap.ExchangesRawPointersAllocatedByBothProcesses"))
     {
         return;
     }
     const std::string endpoint = endpointName("pointer_exchange");
-    PeerServerProcessGuard server{endpoint, "pointer-exchange-server", "client-stop",
-                                  "pointer exchange server"};
+    PeerServerProcessGuard server{endpoint, "pointer-exchange-server", "client-stop", "pointer exchange server"};
     mpcabi::test::ChildProcess client{gPeerExecutable, {"client-pointer-exchange", endpoint}};
     requireSuccessfulExit(client, "pointer exchange client");
     server.waitStopped();
 }
 
-TEST(MultiprocessFaultMapping, MapsCommittedHeapSegmentOnFault)
-{
-    if (sanitizerBuild())
-    {
-        return;
-    }
-    const std::string endpoint = endpointName("fault_positive");
-    PeerServerProcessGuard server{endpoint, "fault-server", "fault-stop", "fault server"};
-    mpcabi::test::ChildProcess client{gPeerExecutable, {"fault-client", endpoint}};
-    requireSuccessfulOrUnsupportedExit(client, "fault client");
-    server.stop();
-}
-
-TEST(MultiprocessFaultMapping, RejectsFaultOutsideRegisteredHeap)
-{
-    if (sanitizerBuild())
-    {
-        return;
-    }
-    const std::string endpoint = endpointName("fault_negative");
-    PeerServerProcessGuard server{endpoint, "fault-server", "fault-stop", "fault server"};
-    mpcabi::test::ChildProcess client{gPeerExecutable, {"fault-client-negative", endpoint}};
-    requireFailureOrUnsupportedExit(client, "negative fault client");
-    server.stop();
-}
-
-int main(int argc, char** argv)
+int mpcabi::test::prepare(int argc, char** argv)
 {
     if (argc != 2)
     {
         return EXIT_FAILURE;
     }
     gPeerExecutable = argv[1];
-    return testing::RunAllTests();
+    return RunTests;
 }

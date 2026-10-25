@@ -90,6 +90,7 @@ namespace vector_math::engine
             return file;
         }
 
+        //! [allocate-range]
         std::uint32_t* allocate_range(const std::size_t count)
         {
             if (count == 0U)
@@ -102,6 +103,7 @@ namespace vector_math::engine
                 {
                     throw std::runtime_error{"shared heap is not initialized"};
                 }
+                // malloc returns null instead of throwing when the heap has no room.
                 void* const memory = gServerHeap->malloc(sizeof(std::uint32_t) * count);
                 if (memory == nullptr)
                 {
@@ -111,6 +113,7 @@ namespace vector_math::engine
             }
             return new std::uint32_t[count];
         }
+        //! [allocate-range]
 
         void release_range(const std::uint32_t* const values) noexcept
         {
@@ -142,9 +145,7 @@ namespace vector_math::engine
         class RangeGuard final
         {
           public:
-            explicit RangeGuard(const std::uint32_t* const values) noexcept : values_{values}
-            {
-            }
+            explicit RangeGuard(const std::uint32_t* const values) noexcept : values_{values} {}
 
             ~RangeGuard() noexcept
             {

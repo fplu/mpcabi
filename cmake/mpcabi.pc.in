@@ -1,0 +1,9 @@
+prefix=${pcfiledir}/@MPCABI_PC_PREFIX@
+libdir=$<PATH:ABSOLUTE_PATH,@CMAKE_INSTALL_LIBDIR@,${prefix}>
+includedir=$<PATH:ABSOLUTE_PATH,@CMAKE_INSTALL_INCLUDEDIR@,${prefix}>
+
+Name: mpcabi
+Description: Cross-process RPC and shared heaps over shared memory
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir} -DMPCABI_LINUX_FAULT_BACKEND_$<UPPER_CASE:@MPCABI_LINUX_FAULT_BACKEND@>=1
+Libs: -L${libdir} -l$<TARGET_FILE_BASE_NAME:mpcabi> -pthread$<$<NOT:$<BOOL:@MPCABI_SHM_OPEN_IN_LIBC@>>: -lrt>

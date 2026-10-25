@@ -2,178 +2,290 @@
   "version": 6,
   "configurePresets": [
     {
-      "name": "dev",
-      "displayName": "Developer build",
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/dev",
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "MPCABI_BUILD_TESTS": "ON",
-        "MPCABI_BUILD_EXAMPLES": "ON",
-        "MPCABI_FORCE_GTEST_SHIM": "ON"
-      }
-    },
-    {
-      "name": "release",
-      "displayName": "Release build",
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/release",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "MPCABI_BUILD_TESTS": "ON",
-        "MPCABI_BUILD_EXAMPLES": "ON",
-        "MPCABI_FORCE_GTEST_SHIM": "ON"
-      }
-    },
-    {
-      "name": "clang",
-      "displayName": "Clang developer build",
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/clang",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_C_COMPILER": "clang",
-        "CMAKE_CXX_COMPILER": "clang++",
-        "MPCABI_BUILD_TESTS": "ON",
-        "MPCABI_BUILD_EXAMPLES": "ON",
-        "MPCABI_FORCE_GTEST_SHIM": "ON"
-      }
-    },
-    {
-      "name": "userfaultfd",
-      "displayName": "Linux userfaultfd fault backend",
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/userfaultfd",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "MPCABI_BUILD_TESTS": "ON",
-        "MPCABI_BUILD_EXAMPLES": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "MPCABI_FORCE_GTEST_SHIM": "ON",
-        "MPCABI_LINUX_FAULT_BACKEND": "userfaultfd"
+        "MPCABI_WARNINGS_AS_ERRORS": "ON"
       }
     },
     {
-      "name": "signal",
-      "displayName": "Linux signal fault backend fallback",
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/signal",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "MPCABI_BUILD_TESTS": "ON",
-        "MPCABI_BUILD_EXAMPLES": "ON",
-        "MPCABI_FORCE_GTEST_SHIM": "ON",
-        "MPCABI_LINUX_FAULT_BACKEND": "signal"
-      }
+      "name": "linux",
+      "hidden": true,
+      "inherits": "base",
+      "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux"}
     },
     {
-      "name": "asan-ubsan",
-      "displayName": "Address/undefined sanitizer build",
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/asan-ubsan",
+      "name": "windows",
+      "hidden": true,
+      "inherits": "base",
+      "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows"},
+      "architecture": {"value": "x64", "strategy": "external"},
+      "toolset": {"value": "host=x64", "strategy": "external"}
+    },
+    {"name": "gcc", "hidden": true, "inherits": "linux",
+      "cacheVariables": {"CMAKE_C_COMPILER": "gcc-13", "CMAKE_CXX_COMPILER": "g++-13"}},
+    {"name": "clang", "hidden": true, "inherits": "linux",
+      "cacheVariables": {"CMAKE_C_COMPILER": "clang-18", "CMAKE_CXX_COMPILER": "clang++-18"}},
+    {"name": "msvc", "hidden": true, "inherits": "windows",
+      "cacheVariables": {"CMAKE_C_COMPILER": "cl", "CMAKE_CXX_COMPILER": "cl"}},
+    {"name": "debug", "hidden": true, "cacheVariables": {"CMAKE_BUILD_TYPE": "Debug"}},
+    {"name": "release", "hidden": true, "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}},
+    {"name": "userfaultfd", "hidden": true, "cacheVariables": {"MPCABI_LINUX_FAULT_BACKEND": "userfaultfd"}},
+    {"name": "signal", "hidden": true, "cacheVariables": {"MPCABI_LINUX_FAULT_BACKEND": "signal"}},
+    {"name": "shared", "hidden": true, "cacheVariables": {"BUILD_SHARED_LIBS": "ON"}},
+    {"name": "python", "hidden": true, "cacheVariables": {"MPCABI_REQUIRE_PYTHON_TEST": "ON"}},
+    {"name": "asan-ubsan", "hidden": true, "cacheVariables": {"MPCABI_SANITIZE": "address,undefined"}},
+    {"name": "library", "hidden": true,
+      "cacheVariables": {"MPCABI_BUILD_TESTS": "OFF", "MPCABI_BUILD_EXAMPLES": "OFF", "CMAKE_C_COMPILER": null}},
+
+    {"name": "gcc-debug-userfaultfd", "inherits": ["gcc", "debug", "userfaultfd", "python"]},
+    {"name": "gcc-debug-signal", "inherits": ["gcc", "debug", "signal", "python"]},
+    {"name": "gcc-release-userfaultfd", "inherits": ["gcc", "release", "userfaultfd", "python"],
+      "cacheVariables": {"MPCABI_BUILD_BENCHMARKS": "ON"}},
+    {"name": "gcc-release-signal", "inherits": ["gcc", "release", "signal", "python"]},
+    {"name": "clang-debug-userfaultfd", "inherits": ["clang", "debug", "userfaultfd", "python"]},
+    {"name": "clang-debug-signal", "inherits": ["clang", "debug", "signal", "python"]},
+    {"name": "clang-release-userfaultfd", "inherits": ["clang", "release", "userfaultfd", "python"]},
+    {"name": "clang-release-signal", "inherits": ["clang", "release", "signal", "python"]},
+    {"name": "shared-gcc-debug-userfaultfd", "inherits": ["gcc", "debug", "userfaultfd", "python", "shared"]},
+    {"name": "shared-clang-release-signal", "inherits": ["clang", "release", "signal", "python", "shared"]},
+    {"name": "pi", "inherits": ["gcc", "debug", "userfaultfd"],
+      "cacheVariables": {"MPCABI_POSIX_PRIORITY_INHERITANCE": "1"}},
+    {
+      "name": "small-limits",
+      "description": "Each limit at the smallest value the tests and examples pass with, as CMakeLists.txt requires",
+      "inherits": ["gcc", "debug", "userfaultfd"],
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
-        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
-        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
-        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
-        "MPCABI_BUILD_TESTS": "ON",
-        "MPCABI_BUILD_EXAMPLES": "ON",
-        "MPCABI_FORCE_GTEST_SHIM": "ON"
+        "MPCABI_MAX_FUNCTION_COUNT": "16",
+        "MPCABI_MAX_CALLBACK_TYPE_COUNT": "32",
+        "MPCABI_MAX_CALLBACK_SLOT_COUNT": "8",
+        "MPCABI_MAX_CALLBACK_OBJECT_COUNT": "9",
+        "MPCABI_MAX_FRAME_DEPTH": "8",
+        "MPCABI_MAX_FUNCTION_NAME_BYTES": "32",
+        "MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES": "32",
+        "MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT": "1",
+        "MPCABI_MAX_OBJECT_NAME_BYTES": "59",
+        "MPCABI_MAX_HEAP_SEGMENT_COUNT": "16",
+        "MPCABI_MAX_FAULT_MAPPED_HEAPS": "3",
+        "MPCABI_MAX_STACK_BYTES": "4096"
       }
     },
+    {"name": "gtest", "inherits": ["gcc", "debug", "userfaultfd"],
+      "cacheVariables": {"MPCABI_FORCE_GTEST_SHIM": "OFF", "CMAKE_REQUIRE_FIND_PACKAGE_GTest": "ON"}},
+    {"name": "coverage", "inherits": ["gcc", "debug", "userfaultfd"],
+      "cacheVariables": {"MPCABI_BUILD_EXAMPLES": "OFF", "MPCABI_ENABLE_COVERAGE": "ON"}},
+    {"name": "asan-ubsan-userfaultfd", "inherits": ["clang", "debug", "userfaultfd", "asan-ubsan"]},
+    {"name": "asan-ubsan-signal", "inherits": ["clang", "debug", "signal", "asan-ubsan"]},
+    {"name": "tsan", "inherits": ["clang", "debug", "signal"], "cacheVariables": {"MPCABI_SANITIZE": "thread"}},
+    {"name": "minimum-cmake", "inherits": ["gcc", "debug", "signal"]},
+    {"name": "old-glibc", "inherits": ["linux", "debug", "signal"],
+      "cacheVariables": {"CMAKE_C_COMPILER": "gcc", "CMAKE_CXX_COMPILER": "g++"}},
+    {"name": "lint-userfaultfd", "inherits": ["clang", "debug", "userfaultfd"],
+      "cacheVariables": {"MPCABI_BUILD_BENCHMARKS": "ON"}},
+    {"name": "lint-signal", "inherits": ["clang", "debug", "signal", "shared"],
+      "cacheVariables": {"MPCABI_BUILD_BENCHMARKS": "ON"}},
+    {"name": "library-static-debug", "inherits": ["library", "gcc", "debug"],
+      "installDir": "${sourceDir}/build/install-static"},
+    {"name": "library-static-release", "inherits": ["library", "gcc", "release"],
+      "installDir": "${sourceDir}/build/install-static"},
+    {"name": "library-shared-debug", "inherits": ["library", "gcc", "debug", "shared"],
+      "installDir": "${sourceDir}/build/install-shared"},
+    {"name": "library-shared-release", "inherits": ["library", "gcc", "release", "shared"],
+      "installDir": "${sourceDir}/build/install-shared"},
+
+    {"name": "msvc-debug-static", "inherits": ["msvc", "debug", "python"]},
+    {"name": "msvc-release-static", "inherits": ["msvc", "release", "python"],
+      "cacheVariables": {"MPCABI_BUILD_BENCHMARKS": "ON"}},
+    {"name": "msvc-debug-shared", "inherits": ["msvc", "debug", "python", "shared"]},
+    {"name": "msvc-release-shared", "inherits": ["msvc", "release", "python", "shared"]},
+    {"name": "msvc-mt", "inherits": ["library", "msvc", "release"],
+      "cacheVariables": {"CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded"}},
+    {"name": "msvc-tidy", "inherits": ["msvc", "debug"], "cacheVariables": {"MPCABI_BUILD_BENCHMARKS": "ON"}},
+    {"name": "clang-cl-debug", "inherits": ["windows", "debug"],
+      "cacheVariables": {"CMAKE_C_COMPILER": "clang-cl", "CMAKE_CXX_COMPILER": "clang-cl"}},
     {
-      "name": "coverage",
-      "displayName": "Coverage build",
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/coverage",
+      "name": "large-limits",
+      "inherits": ["msvc", "debug"],
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "MPCABI_BUILD_TESTS": "ON",
-        "MPCABI_BUILD_EXAMPLES": "OFF",
-        "MPCABI_FORCE_GTEST_SHIM": "ON",
-        "MPCABI_ENABLE_COVERAGE": "ON"
+        "MPCABI_MAX_FUNCTION_COUNT": "4096",
+        "MPCABI_MAX_CALLBACK_TYPE_COUNT": "4096",
+        "MPCABI_MAX_CALLBACK_SLOT_COUNT": "4096",
+        "MPCABI_MAX_CALLBACK_OBJECT_COUNT": "65535",
+        "MPCABI_MAX_FRAME_DEPTH": "1024",
+        "MPCABI_MAX_OBJECT_NAME_BYTES": "200",
+        "MPCABI_MAX_HEAP_SEGMENT_COUNT": "65535",
+        "MPCABI_MAX_FAULT_MAPPED_HEAPS": "1024"
       }
     }
   ],
   "buildPresets": [
-    {
-      "name": "dev",
-      "configurePreset": "dev"
-    },
-    {
-      "name": "release",
-      "configurePreset": "release"
-    },
-    {
-      "name": "clang",
-      "configurePreset": "clang"
-    },
-    {
-      "name": "userfaultfd",
-      "configurePreset": "userfaultfd"
-    },
-    {
-      "name": "signal",
-      "configurePreset": "signal"
-    },
-    {
-      "name": "asan-ubsan",
-      "configurePreset": "asan-ubsan"
-    },
-    {
-      "name": "coverage",
-      "configurePreset": "coverage"
-    }
+    {"name": "gcc-debug-userfaultfd", "configurePreset": "gcc-debug-userfaultfd"},
+    {"name": "gcc-debug-signal", "configurePreset": "gcc-debug-signal"},
+    {"name": "gcc-release-userfaultfd", "configurePreset": "gcc-release-userfaultfd"},
+    {"name": "gcc-release-signal", "configurePreset": "gcc-release-signal"},
+    {"name": "clang-debug-userfaultfd", "configurePreset": "clang-debug-userfaultfd"},
+    {"name": "clang-debug-signal", "configurePreset": "clang-debug-signal"},
+    {"name": "clang-release-userfaultfd", "configurePreset": "clang-release-userfaultfd"},
+    {"name": "clang-release-signal", "configurePreset": "clang-release-signal"},
+    {"name": "shared-gcc-debug-userfaultfd", "configurePreset": "shared-gcc-debug-userfaultfd"},
+    {"name": "shared-clang-release-signal", "configurePreset": "shared-clang-release-signal"},
+    {"name": "pi", "configurePreset": "pi"},
+    {"name": "small-limits", "configurePreset": "small-limits"},
+    {"name": "gtest", "configurePreset": "gtest"},
+    {"name": "coverage", "configurePreset": "coverage"},
+    {"name": "asan-ubsan-userfaultfd", "configurePreset": "asan-ubsan-userfaultfd"},
+    {"name": "asan-ubsan-signal", "configurePreset": "asan-ubsan-signal"},
+    {"name": "tsan", "configurePreset": "tsan"},
+    {"name": "minimum-cmake", "configurePreset": "minimum-cmake"},
+    {"name": "old-glibc", "configurePreset": "old-glibc"},
+    {"name": "check-format", "configurePreset": "lint-signal", "targets": ["check-format"]},
+    {"name": "check-tidy-userfaultfd", "configurePreset": "lint-userfaultfd", "targets": ["check-tidy"]},
+    {"name": "check-tidy-signal", "configurePreset": "lint-signal", "targets": ["check-tidy"]},
+    {"name": "library-static-debug", "configurePreset": "library-static-debug"},
+    {"name": "library-static-release", "configurePreset": "library-static-release"},
+    {"name": "library-shared-debug", "configurePreset": "library-shared-debug"},
+    {"name": "library-shared-release", "configurePreset": "library-shared-release"},
+    {"name": "msvc-debug-static", "configurePreset": "msvc-debug-static"},
+    {"name": "msvc-release-static", "configurePreset": "msvc-release-static"},
+    {"name": "msvc-debug-shared", "configurePreset": "msvc-debug-shared"},
+    {"name": "msvc-release-shared", "configurePreset": "msvc-release-shared"},
+    {"name": "msvc-mt", "configurePreset": "msvc-mt"},
+    {"name": "check-tidy-msvc", "configurePreset": "msvc-tidy", "targets": ["check-tidy"]},
+    {"name": "clang-cl-debug", "configurePreset": "clang-cl-debug"},
+    {"name": "large-limits", "configurePreset": "large-limits"}
   ],
   "testPresets": [
-    {
-      "name": "dev",
-      "configurePreset": "dev",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "release",
-      "configurePreset": "release",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "clang",
-      "configurePreset": "clang",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "userfaultfd",
-      "configurePreset": "userfaultfd",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "signal",
-      "configurePreset": "signal",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "asan-ubsan",
-      "configurePreset": "asan-ubsan",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "coverage",
-      "configurePreset": "coverage",
-      "output": {
-        "outputOnFailure": true
-      }
-    }
+    {"name": "test-base", "hidden": true, "output": {"outputOnFailure": true}, "execution": {"timeout": 180}},
+    {"name": "ci", "hidden": true, "environment": {"MPCABI_REQUIRE_FAULT_BACKEND": "1"}},
+    {"name": "gcc-debug-userfaultfd", "inherits": "test-base", "configurePreset": "gcc-debug-userfaultfd"},
+    {"name": "gcc-debug-signal", "inherits": "test-base", "configurePreset": "gcc-debug-signal"},
+    {"name": "gcc-release-userfaultfd", "inherits": "test-base", "configurePreset": "gcc-release-userfaultfd"},
+    {"name": "gcc-release-signal", "inherits": "test-base", "configurePreset": "gcc-release-signal"},
+    {"name": "clang-debug-userfaultfd", "inherits": "test-base", "configurePreset": "clang-debug-userfaultfd"},
+    {"name": "clang-debug-signal", "inherits": "test-base", "configurePreset": "clang-debug-signal"},
+    {"name": "clang-release-userfaultfd", "inherits": "test-base", "configurePreset": "clang-release-userfaultfd"},
+    {"name": "clang-release-signal", "inherits": "test-base", "configurePreset": "clang-release-signal"},
+    {"name": "shared-gcc-debug-userfaultfd", "inherits": "test-base",
+      "configurePreset": "shared-gcc-debug-userfaultfd"},
+    {"name": "shared-clang-release-signal", "inherits": "test-base", "configurePreset": "shared-clang-release-signal"},
+    {"name": "pi", "inherits": "test-base", "configurePreset": "pi"},
+    {"name": "small-limits", "inherits": "test-base", "configurePreset": "small-limits"},
+    {"name": "gtest", "inherits": "test-base", "configurePreset": "gtest"},
+    {"name": "coverage", "inherits": "test-base", "configurePreset": "coverage"},
+    {"name": "asan-ubsan-userfaultfd", "inherits": "test-base", "configurePreset": "asan-ubsan-userfaultfd",
+      "environment": {"UBSAN_OPTIONS": "print_stacktrace=1"}},
+    {"name": "asan-ubsan-signal", "inherits": "test-base", "configurePreset": "asan-ubsan-signal",
+      "environment": {"ASAN_OPTIONS": "allow_user_segv_handler=1", "UBSAN_OPTIONS": "print_stacktrace=1"}},
+    {"name": "tsan", "inherits": "test-base", "configurePreset": "tsan",
+      "description": "heap excluded: TSan reserves the fixed bases, and without ASLR the heaps of two peers collide",
+      "environment": {"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"},
+      "filter": {"exclude": {"label": "^heap$"}}},
+    {"name": "minimum-cmake", "inherits": "test-base", "configurePreset": "minimum-cmake"},
+    {"name": "old-glibc", "inherits": "test-base", "configurePreset": "old-glibc"},
+    {"name": "msvc-debug-static", "inherits": "test-base", "configurePreset": "msvc-debug-static"},
+    {"name": "msvc-release-static", "inherits": "test-base", "configurePreset": "msvc-release-static"},
+    {"name": "msvc-debug-shared", "inherits": "test-base", "configurePreset": "msvc-debug-shared"},
+    {"name": "msvc-release-shared", "inherits": "test-base", "configurePreset": "msvc-release-shared"},
+    {"name": "clang-cl-debug", "inherits": "test-base", "configurePreset": "clang-cl-debug"},
+    {"name": "large-limits", "inherits": "test-base", "configurePreset": "large-limits"},
+    {"name": "ci-gcc-debug-userfaultfd", "inherits": ["gcc-debug-userfaultfd", "ci"]},
+    {"name": "ci-gcc-debug-signal", "inherits": ["gcc-debug-signal", "ci"]},
+    {"name": "ci-gcc-release-userfaultfd", "inherits": ["gcc-release-userfaultfd", "ci"]},
+    {"name": "ci-gcc-release-signal", "inherits": ["gcc-release-signal", "ci"]},
+    {"name": "ci-clang-debug-userfaultfd", "inherits": ["clang-debug-userfaultfd", "ci"]},
+    {"name": "ci-clang-debug-signal", "inherits": ["clang-debug-signal", "ci"]},
+    {"name": "ci-clang-release-userfaultfd", "inherits": ["clang-release-userfaultfd", "ci"]},
+    {"name": "ci-clang-release-signal", "inherits": ["clang-release-signal", "ci"]},
+    {"name": "ci-shared-gcc-debug-userfaultfd", "inherits": ["shared-gcc-debug-userfaultfd", "ci"]},
+    {"name": "ci-shared-clang-release-signal", "inherits": ["shared-clang-release-signal", "ci"]},
+    {"name": "ci-pi", "inherits": ["pi", "ci"]},
+    {"name": "ci-small-limits", "inherits": ["small-limits", "ci"]},
+    {"name": "ci-gtest", "inherits": ["gtest", "ci"]},
+    {"name": "ci-coverage", "inherits": ["coverage", "ci"]},
+    {"name": "ci-asan-ubsan-userfaultfd", "inherits": ["asan-ubsan-userfaultfd", "ci"]},
+    {"name": "ci-asan-ubsan-signal", "inherits": ["asan-ubsan-signal", "ci"]},
+    {"name": "ci-tsan", "inherits": ["tsan", "ci"]},
+    {"name": "ci-minimum-cmake", "inherits": ["minimum-cmake", "ci"]},
+    {"name": "ci-old-glibc", "inherits": ["old-glibc", "ci"]},
+    {"name": "ci-msvc-debug-static", "inherits": ["msvc-debug-static", "ci"]},
+    {"name": "ci-msvc-release-static", "inherits": ["msvc-release-static", "ci"]},
+    {"name": "ci-msvc-debug-shared", "inherits": ["msvc-debug-shared", "ci"]},
+    {"name": "ci-msvc-release-shared", "inherits": ["msvc-release-shared", "ci"]},
+    {"name": "ci-clang-cl-debug", "inherits": ["clang-cl-debug", "ci"]},
+    {"name": "ci-large-limits", "inherits": ["large-limits", "ci"]}
+  ],
+  "workflowPresets": [
+    {"name": "gcc-debug-userfaultfd", "steps": [{"type": "configure", "name": "gcc-debug-userfaultfd"},
+      {"type": "build", "name": "gcc-debug-userfaultfd"}, {"type": "test", "name": "ci-gcc-debug-userfaultfd"}]},
+    {"name": "gcc-debug-signal", "steps": [{"type": "configure", "name": "gcc-debug-signal"},
+      {"type": "build", "name": "gcc-debug-signal"}, {"type": "test", "name": "ci-gcc-debug-signal"}]},
+    {"name": "gcc-release-userfaultfd", "steps": [{"type": "configure", "name": "gcc-release-userfaultfd"},
+      {"type": "build", "name": "gcc-release-userfaultfd"}, {"type": "test", "name": "ci-gcc-release-userfaultfd"}]},
+    {"name": "gcc-release-signal", "steps": [{"type": "configure", "name": "gcc-release-signal"},
+      {"type": "build", "name": "gcc-release-signal"}, {"type": "test", "name": "ci-gcc-release-signal"}]},
+    {"name": "clang-debug-userfaultfd", "steps": [{"type": "configure", "name": "clang-debug-userfaultfd"},
+      {"type": "build", "name": "clang-debug-userfaultfd"}, {"type": "test", "name": "ci-clang-debug-userfaultfd"}]},
+    {"name": "clang-debug-signal", "steps": [{"type": "configure", "name": "clang-debug-signal"},
+      {"type": "build", "name": "clang-debug-signal"}, {"type": "test", "name": "ci-clang-debug-signal"}]},
+    {"name": "clang-release-userfaultfd", "steps": [{"type": "configure", "name": "clang-release-userfaultfd"},
+      {"type": "build", "name": "clang-release-userfaultfd"},
+      {"type": "test", "name": "ci-clang-release-userfaultfd"}]},
+    {"name": "clang-release-signal", "steps": [{"type": "configure", "name": "clang-release-signal"},
+      {"type": "build", "name": "clang-release-signal"}, {"type": "test", "name": "ci-clang-release-signal"}]},
+    {"name": "shared-gcc-debug-userfaultfd", "steps": [{"type": "configure", "name": "shared-gcc-debug-userfaultfd"},
+      {"type": "build", "name": "shared-gcc-debug-userfaultfd"},
+      {"type": "test", "name": "ci-shared-gcc-debug-userfaultfd"}]},
+    {"name": "shared-clang-release-signal", "steps": [{"type": "configure", "name": "shared-clang-release-signal"},
+      {"type": "build", "name": "shared-clang-release-signal"},
+      {"type": "test", "name": "ci-shared-clang-release-signal"}]},
+    {"name": "pi", "steps": [{"type": "configure", "name": "pi"}, {"type": "build", "name": "pi"},
+      {"type": "test", "name": "ci-pi"}]},
+    {"name": "small-limits", "steps": [{"type": "configure", "name": "small-limits"},
+      {"type": "build", "name": "small-limits"}, {"type": "test", "name": "ci-small-limits"}]},
+    {"name": "gtest", "steps": [{"type": "configure", "name": "gtest"}, {"type": "build", "name": "gtest"},
+      {"type": "test", "name": "ci-gtest"}]},
+    {"name": "coverage", "steps": [{"type": "configure", "name": "coverage"}, {"type": "build", "name": "coverage"},
+      {"type": "test", "name": "ci-coverage"}]},
+    {"name": "asan-ubsan-userfaultfd", "steps": [{"type": "configure", "name": "asan-ubsan-userfaultfd"},
+      {"type": "build", "name": "asan-ubsan-userfaultfd"}, {"type": "test", "name": "ci-asan-ubsan-userfaultfd"}]},
+    {"name": "asan-ubsan-signal", "steps": [{"type": "configure", "name": "asan-ubsan-signal"},
+      {"type": "build", "name": "asan-ubsan-signal"}, {"type": "test", "name": "ci-asan-ubsan-signal"}]},
+    {"name": "tsan", "steps": [{"type": "configure", "name": "tsan"}, {"type": "build", "name": "tsan"},
+      {"type": "test", "name": "ci-tsan"}]},
+    {"name": "minimum-cmake", "steps": [{"type": "configure", "name": "minimum-cmake"},
+      {"type": "build", "name": "minimum-cmake"}, {"type": "test", "name": "ci-minimum-cmake"}]},
+    {"name": "old-glibc", "steps": [{"type": "configure", "name": "old-glibc"},
+      {"type": "build", "name": "old-glibc"}, {"type": "test", "name": "ci-old-glibc"}]},
+    {"name": "lint-userfaultfd", "steps": [{"type": "configure", "name": "lint-userfaultfd"},
+      {"type": "build", "name": "check-tidy-userfaultfd"}]},
+    {"name": "lint-signal", "steps": [{"type": "configure", "name": "lint-signal"},
+      {"type": "build", "name": "check-format"}, {"type": "build", "name": "check-tidy-signal"}]},
+    {"name": "library-static-debug", "steps": [{"type": "configure", "name": "library-static-debug"},
+      {"type": "build", "name": "library-static-debug"}]},
+    {"name": "library-static-release", "steps": [{"type": "configure", "name": "library-static-release"},
+      {"type": "build", "name": "library-static-release"}]},
+    {"name": "library-shared-debug", "steps": [{"type": "configure", "name": "library-shared-debug"},
+      {"type": "build", "name": "library-shared-debug"}]},
+    {"name": "library-shared-release", "steps": [{"type": "configure", "name": "library-shared-release"},
+      {"type": "build", "name": "library-shared-release"}]},
+    {"name": "msvc-debug-static", "steps": [{"type": "configure", "name": "msvc-debug-static"},
+      {"type": "build", "name": "msvc-debug-static"}, {"type": "test", "name": "ci-msvc-debug-static"}]},
+    {"name": "msvc-release-static", "steps": [{"type": "configure", "name": "msvc-release-static"},
+      {"type": "build", "name": "msvc-release-static"}, {"type": "test", "name": "ci-msvc-release-static"}]},
+    {"name": "msvc-debug-shared", "steps": [{"type": "configure", "name": "msvc-debug-shared"},
+      {"type": "build", "name": "msvc-debug-shared"}, {"type": "test", "name": "ci-msvc-debug-shared"}]},
+    {"name": "msvc-release-shared", "steps": [{"type": "configure", "name": "msvc-release-shared"},
+      {"type": "build", "name": "msvc-release-shared"}, {"type": "test", "name": "ci-msvc-release-shared"}]},
+    {"name": "msvc-mt", "steps": [{"type": "configure", "name": "msvc-mt"}, {"type": "build", "name": "msvc-mt"}]},
+    {"name": "msvc-tidy", "steps": [{"type": "configure", "name": "msvc-tidy"},
+      {"type": "build", "name": "check-tidy-msvc"}]},
+    {"name": "clang-cl-debug", "steps": [{"type": "configure", "name": "clang-cl-debug"},
+      {"type": "build", "name": "clang-cl-debug"}, {"type": "test", "name": "ci-clang-cl-debug"}]},
+    {"name": "large-limits", "steps": [{"type": "configure", "name": "large-limits"},
+      {"type": "build", "name": "large-limits"}, {"type": "test", "name": "ci-large-limits"}]}
   ]
 }

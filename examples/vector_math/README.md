@@ -1,52 +1,57 @@
 # Vector math example
 
-This example is the main architecture demo for `mpcabi`. It models a small 2D `uint32_t` vector-file API in two interchangeable configurations:
+A C-style API of files of 32-bit values, [vector_math.hpp](vector_math.hpp), with two implementations: a local one that
+calls the engine in the process, and a remote one that calls the same engine in a server process through mpcabi. The
+same [client.cpp](client.cpp) runs with each.
 
-- **local**: `client.cpp` links against `vector_math_local.cpp` and calls an in-process engine;
-- **remote**: the same `client.cpp` links against `vector_math_remote.cpp`, connects to `server.cpp`, and uses `mpcabi` for typed RPC, stack payloads, shared-heap ranges, and callback conversion.
+## What it shows
 
-The client includes only one public header:
+- [server.cpp](server.cpp): files under 64-bit ids that belong to the connection that opened them; an id that the
+  caller did not open, or closed, fails, and `onDisconnect` closes what a client left open. Each wire function returns
+  a status instead of letting an exception out. The server frees what its functions use only after `run()` returned,
+  and stops when a client calls `stop`, on Ctrl+C and on SIGTERM ([examples/common](../common)).
+- [vector_math_wire.hpp](vector_math_wire.hpp): the wire functions as `noexcept` pointer types, whose failed calls
+  return `Status::CallFailed`; values that travel in the call, and results that come back by copy-back.
+- [vector_math_remote.cpp](vector_math_remote.cpp): the remote API throws the engine's exception types again, rethrows
+  what a callback threw once the call returned, and keeps its state in an object between `initialize()` and the
+  required `shutdown()`. `load_range()` returns memory of the server's shared heap, which `free_range()` frees in the
+  client.
 
-```cpp
-#include "vector_math.hpp"
+The server gets ids, sizes and strings as the client wrote them, and checks them
+([trust model](../../SECURITY.md#trust-model)).
+
+## Build and run
+
+Build mpcabi into `build/start` as [getting started](../../docs/getting-started.md#build-mpcabi) does. From the root of
+the sources, run the local client:
+
+<!-- run: ci -->
+```shell
+./build/start/bin/mpcabi_vector_math_local_example
 ```
 
-The call sites are intentionally identical in both modes. The main semantic difference is initialization: remote initialization binds the endpoint, maps the shared heap, obtains remote function pointers, and registers callback local/remote pairs. After `vector_math::initialize(config)`, calls such as `get_at`, `load_range`, `write_at`, and `visit_ranges_until` look the same as local calls. In remote mode, callbacks passed to `visit_ranges_until()` and `find_first()` must be the callbacks registered in `ClientConfig`; passing another function pointer is rejected before dispatch.
+Then start the server in one terminal and the remote client in another, which stops the server once it is done:
 
-Normal client teardown uses `vector_math::shutdown()`. In remote mode this only releases the client connection, callback registrations, and heap mapping. The separate `vector_math::request_server_shutdown()` helper exists so this self-contained demo and the tests can stop the remote server process explicitly.
-
-## API cases covered
-
-| API | Transfer case |
-|---|---|
-| `VectorFile open_vector(const char* path)` | Path string is pushed to the RPC stack in remote mode. |
-| `std::uint32_t get_at(VectorFile file, std::size_t index)` | Opaque handle plus scalar arguments. |
-| `const std::uint32_t* load_range(...)` / `free_range(...)` | Returned data is API-owned; remote mode returns shared-heap memory. |
-| `std::uint64_t sum_buffer(const std::uint32_t* values, std::size_t count)` | Input buffer is pushed to the RPC stack. |
-| `void write_at(...)` | Client buffer is pushed to the RPC stack before the remote write. |
-| `std::size_t copy_range_to_buffer(...)` | Output buffer uses stack copy-back. |
-| `visit_ranges_until(...)` and `find_first(...)` | Callback function pointers are converted through registered local/remote pairs. |
-| `VectorMetadata get_metadata(...)` | Trivially copyable struct return. |
-| `compare_ranges(...)` | Multiple opaque handles in one call. |
-
-## Running it
-
-Local mode:
-
-```bash
-./build/dev/examples/vector_math/mpcabi_vector_math_local_example
+<!-- run: ci -->
+```shell
+./build/start/bin/mpcabi_vector_math_remote_server
 ```
 
-Remote mode, terminal 1:
-
-```bash
-./build/dev/examples/vector_math/mpcabi_vector_math_remote_server demo.endpoint demo.heap
+<!-- run: ci -->
+```shell
+./build/start/bin/mpcabi_vector_math_remote_client_example
 ```
 
-Remote mode, terminal 2:
+Each client prints:
 
-```bash
-./build/dev/examples/vector_math/mpcabi_vector_math_remote_client_example demo.endpoint demo.heap
+<!-- snippet: examples/vector_math/expected_output.txt -->
+```text
+vector math scenario passed
 ```
 
-Both clients print `vector math scenario passed` when the scenario succeeds. The remote client requests demo-server shutdown before it exits.
+The server and the remote client take an endpoint and a heap name as arguments, `mpcabi.vector_math` and
+`mpcabi.vector_math.heap` by default.
+
+## Read next
+
+[How to run a C library in another process](../../docs/guides/wrap-a-c-api.md) walks through this code.

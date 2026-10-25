@@ -2,116 +2,67 @@
 // SPDX-License-Identifier: MIT
 
 /// \file
-/// \brief Declares the public mpcabi API from limits.hpp.
+/// RPC limits. The configurable ones come from <mpcabi/config.hpp>.
 
 #pragma once
 
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mpcabi/config.hpp>
+#include <mpcabi/version.hpp>
 
-namespace mpcabi
+namespace mpcabi::rpc
 {
+    MPCABI_BEGIN_NAMESPACE
 
-    /// Maximum byte count carried by one RPC stack payload.
-    static constexpr std::size_t MaxStackBytes = 65536U;
+    /// Upper bound of a stack size (MPCABI_MAX_STACK_BYTES): the capacity of a stack and a negotiated link stack size
+    /// never exceed it. It sizes no buffer.
+    static constexpr std::size_t MaxStackBytes = static_cast<std::size_t>(MPCABI_MAX_STACK_BYTES);
 
-    /// Default runtime-configured stack payload capacity.
-    static constexpr std::size_t DefaultStackBytes = 8192U;
+    // Stack sizes travel as 32-bit values in the shared layouts, and a mailbox holds two stacks.
+    static_assert(MaxStackBytes <= (std::size_t{1U} << 30U), "MaxStackBytes must be at most 1 GiB");
 
-    /// Maximum alignment supported by SharedStack typed storage.
+    /// Default stack size: 64 KiB, or MaxStackBytes rounded down to a multiple of 64 when that is smaller, so the
+    /// default always passes validation.
+    static constexpr std::size_t DefaultStackBytes =
+        (MaxStackBytes < 65536U) ? (MaxStackBytes & ~std::size_t{63U}) : std::size_t{65536U};
+
+    /// Largest alignment of a value in a stack.
     static constexpr std::size_t MaxStackAlignment = 64U;
 
-    /// Maximum byte count used to store a function pointer representation.
+    /// Most bytes of a function pointer representation.
     static constexpr std::size_t MaxFunctionPointerBytes = 32U;
 
-    /// Maximum byte count for a registered function name.
-    static constexpr std::size_t MaxFunctionNameBytes = 64U;
+    /// Most bytes of a function name, terminator included (MPCABI_MAX_FUNCTION_NAME_BYTES).
+    static constexpr std::size_t MaxFunctionNameBytes = MPCABI_MAX_FUNCTION_NAME_BYTES;
 
-    /// Maximum byte count for an endpoint or session name.
-    static constexpr std::size_t MaxEndpointNameBytes = 128U;
+    /// Most bytes of an endpoint name, terminator included (MPCABI_MAX_OBJECT_NAME_BYTES).
+    static constexpr std::size_t MaxEndpointNameBytes = MPCABI_MAX_OBJECT_NAME_BYTES;
 
-    /// Maximum number of entries in one function collection.
-    static constexpr std::size_t MaxFunctionCount = 32U;
+    /// Most entries of one function collection (MPCABI_MAX_FUNCTION_COUNT).
+    static constexpr std::size_t MaxFunctionCount = MPCABI_MAX_FUNCTION_COUNT;
 
-    /// Maximum byte count used to store a callback type name on the wire.
-    static constexpr std::size_t MaxCallbackTypeNameBytes = 512U;
+    /// Most bytes of a callback type's wire name, terminator included (MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES).
+    static constexpr std::size_t MaxCallbackTypeNameBytes = MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES;
 
-    /// Maximum number of callback types registered by one endpoint.
-    static constexpr std::size_t MaxCallbackTypeCount = 16U;
+    /// Most callback types that one FunctionCollection declares, one Client registers, and the Servers of a process
+    /// bind (MPCABI_MAX_CALLBACK_TYPE_COUNT).
+    static constexpr std::size_t MaxCallbackTypeCount = MPCABI_MAX_CALLBACK_TYPE_COUNT;
 
-    /// Maximum number of static callback slots per callback type.
-    static constexpr std::size_t MaxCallbackSlotCount = 16U;
+    /// Largest stub count N of a CallbackStubSet (MPCABI_MAX_CALLBACK_SLOT_COUNT).
+    static constexpr std::size_t MaxCallbackSlotCount = MPCABI_MAX_CALLBACK_SLOT_COUNT;
 
-    /// Maximum number of locally exported callback objects.
-    static constexpr std::size_t MaxCallbackObjectCount = 64U;
+    /// Most callback registrations of one Client (MPCABI_MAX_CALLBACK_OBJECT_COUNT).
+    static constexpr std::size_t MaxCallbackObjectCount = MPCABI_MAX_CALLBACK_OBJECT_COUNT;
 
-    /// Maximum number of active inbound callback slot bindings.
-    static constexpr std::size_t MaxCallbackBindingCount = 64U;
+    /// Most pointer copies attached to one callback invocation (MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT).
+    static constexpr std::size_t MaxCallbackPointerCopyCount = MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT;
 
-    /// Maximum number of pointer copies attached to one callback invocation.
-    static constexpr std::size_t MaxCallbackPointerCopyCount = 8U;
+    /// Maximum nesting depth of calls on one thread (MPCABI_MAX_FRAME_DEPTH).
+    static constexpr std::size_t MaxFrameDepth = MPCABI_MAX_FRAME_DEPTH;
 
-    /// Maximum number of nested RPC frames per logical thread.
-    static constexpr std::size_t MaxFrameDepth = 32U;
-
-    /// Maximum number of pending messages parked by one runtime.
-    static constexpr std::size_t MaxPendingMessageCount = 16U;
-
-    /// Maximum number of messages stored in each shared-memory direction queue.
-    static constexpr std::size_t MaxQueueMessageCount = 16U;
-
-    /// Default number of messages stored in each shared-memory direction queue.
-    static constexpr std::size_t DefaultQueueMessageCount = 4U;
-
-    /// Default queue capacity selected by Rpc::Server when not overridden.
-    static constexpr std::size_t DefaultServerQueueCapacity = 16U;
-
-    /// Maximum number of client connection requests that can be pending in the listener control plane.
-    /// This is not a limit on established server sessions; server session workers are stored dynamically.
-    static constexpr std::size_t MaxPendingConnectionCount = 64U;
-
-    /// Wire protocol version expected by both peers.
-    static constexpr std::uint32_t ProtocolVersion = 4U;
-
-    /// ABI marker used during channel validation.
-    static constexpr std::uint32_t AbiMarker = 0x01020304U;
-
-    /// Default timeout used only during listener/session initialization handshakes.
+    /// Default of ConnectOptions::handshakeTimeout and ServerOptions::handshakeTimeout, in milliseconds.
     static constexpr std::uint32_t DefaultHandshakeTimeoutMs = 10000U;
 
-    /// Backward-compatible spelling for the default handshake timeout.
-    static constexpr std::uint32_t DefaultOperationTimeoutMs = DefaultHandshakeTimeoutMs;
-
-    /// Strong type naming the bounded wait budget for listener/session setup.
-    ///
-    /// This timeout applies only to rendezvous and initialization. Established RPC traffic uses blocking channel
-    /// operations because user code, nested callbacks, and queue backpressure may block indefinitely.
-    class HandshakeTimeout final
-    {
-      public:
-        /// Creates a handshake timeout value. Zero means fail fast; negative values are treated as already expired.
-        explicit constexpr HandshakeTimeout(
-            const std::chrono::milliseconds value = std::chrono::milliseconds{DefaultHandshakeTimeoutMs}) noexcept
-            : value_{value}
-        {
-        }
-
-        /// Returns the handshake timeout duration.
-        constexpr std::chrono::milliseconds value() const noexcept
-        {
-            return value_;
-        }
-
-      private:
-        /// Timeout duration.
-        std::chrono::milliseconds value_;
-    };
-
-    /// Wire protocol marker used to identify initialized shared memory.
-    static constexpr std::uint32_t ChannelMagic = 0x4D504343U;
-
-    /// Wire protocol marker used to identify initialized listener shared memory.
-    static constexpr std::uint32_t ListenerMagic = 0x4D504C53U;
-
-} // namespace mpcabi
+    MPCABI_END_NAMESPACE
+} // namespace mpcabi::rpc

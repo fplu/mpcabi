@@ -2,126 +2,68 @@
 // SPDX-License-Identifier: MIT
 
 /// \file
-/// \brief Declares the public mpcabi API from fault_mapping.hpp.
+/// The fault backend that maps a heap segment into a process when a thread first touches it.
 
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
+#include <mpcabi/config.hpp>
 
 namespace mpcabi::heap
 {
+    MPCABI_BEGIN_NAMESPACE
 
-    struct HeapControlBlock;
-
-    /// Describes how a process fault address relates to registered heap windows.
-    enum class FaultAddressResolution
-    {
-        /// The address is not inside any registered shared-heap virtual window.
-        NotInRegisteredHeap,
-
-        /// The address is inside a registered heap window, but no shared segment owns that range yet.
-        InReservedButUncommitted,
-
-        /// The address is inside a committed shared segment that was already mapped in this process.
-        AlreadyMappedCommittedRange,
-
-        /// The address is inside a committed shared segment and the resolver mapped it in this process.
-        MappedCommittedRange,
-
-        /// The address is inside a committed shared segment, but mapping it failed.
-        MappingFailed,
-
-        /// The registry cannot accept more shared heaps.
-        RegistryFull
-    };
-
-    /// Describes one registered raw-pointer heap window.
-    struct FaultMappedHeapWindow final
-    {
-        /// Base address of the raw-pointer virtual heap window.
-        void* baseAddress;
-
-        /// Total reserved byte size of the virtual heap window.
-        std::size_t reservedBytes;
-
-        /// Byte size of one segment-backed committed range.
-        std::size_t segmentBytes;
-
-        /// Maximum number of segments inside the window.
-        std::size_t maxSegments;
-
-        /// Number of leading segments already mapped by the owning heap handle.
-        std::size_t mappedSegments;
-    };
-
-    /// Identifies the compiled fault mapping backend.
+    /// Fault backend selected at build time.
     enum class FaultMappingBackend
     {
-        /// POSIX SIGSEGV/SIGBUS handler backend.
+        /// POSIX SIGSEGV handler (MPCABI_LINUX_FAULT_BACKEND=signal). It is not installed again after the application
+        /// sets SIGSEGV to SIG_DFL or SIG_IGN, so a touch of a segment that this process has not mapped then ends the
+        /// process. The default, LinuxUserfaultfd, is unaffected.
         PosixSignal,
 
-        /// Linux userfaultfd service-thread backend.
+        /// Linux userfaultfd service thread (MPCABI_LINUX_FAULT_BACKEND=userfaultfd, the Linux default).
         LinuxUserfaultfd,
 
-        /// Windows vectored exception handler backend.
+        /// Windows vectored exception handler.
         WindowsVeh
     };
 
-    /// Returns the backend selected at compile time.
-    FaultMappingBackend configuredFaultMappingBackend() noexcept;
+    /// The backend this build compiles in, whether or not it can run on this host (faultMappingBackendAvailable()).
+    MPCABI_API FaultMappingBackend configuredFaultMappingBackend() noexcept;
 
-    /// Returns true when the selected backend can be installed on this host.
-    bool faultMappingBackendAvailable() noexcept;
+    /// True when the backend can run on this host. userfaultfd tries to create a descriptor, which the kernel's policy
+    /// may refuse, and is unavailable while mlockall(MCL_FUTURE) is in effect, which populates memory as it is mapped:
+    /// a populated page never faults. The signal and Windows backends return true; a Windows heap also needs the
+    /// placeholder mappings of Windows 10 version 1803.
+    [[nodiscard]] MPCABI_API bool faultMappingBackendAvailable() noexcept;
 
-    /// Installs process fault hooks used by the shared heap address window layer.
-    class FaultMappingGuard final
+    /// One reference on the process-wide fault backend. The first reference in a process installs the backend and the
+    /// last one removes it, except a SIGSEGV hook that another handler replaced since: that handler may chain to it, so
+    /// it stays and is not installed again. Heaps take their own reference, so a guard only keeps the backend running
+    /// between heaps. Thread-safe.
+    class MPCABI_API FaultMappingGuard final
     {
       public:
-        /// Installs the process handler when the platform supports it.
+        /// Takes a reference; installed() is false when the backend cannot be installed on this host.
         FaultMappingGuard() noexcept;
 
-        /// Uninstalls the process handler when this guard owns it.
+        /// Drops the reference.
         ~FaultMappingGuard() noexcept;
 
         FaultMappingGuard(const FaultMappingGuard&) = delete;
         FaultMappingGuard& operator=(const FaultMappingGuard&) = delete;
 
-        /// Moves a guard.
         FaultMappingGuard(FaultMappingGuard&& other) noexcept;
 
-        /// Move-assigns a guard.
+        /// Drops this guard's reference, then takes over the other's.
         FaultMappingGuard& operator=(FaultMappingGuard&& other) noexcept;
 
-        /// Returns true when a handler was installed.
-        bool installed() const noexcept;
+        /// True while this guard holds a reference, so the backend runs.
+        [[nodiscard]] bool installed() const noexcept;
 
       private:
-        friend struct FaultMappingGuardAccess;
-
-        /// Native handler token.
+        /// Non-null while this guard holds a reference.
         void* token_;
     };
 
-    /// Registers a heap window as a possible raw-pointer fault target.
-    FaultAddressResolution registerFaultMappedHeap(const char* heapName, HeapControlBlock& control) noexcept;
-
-    /// Unregisters a previously registered heap window.
-    void unregisterFaultMappedHeap(const HeapControlBlock& control) noexcept;
-
-    /// Records that a committed segment is already mapped by an owning heap handle.
-    void noteFaultMappedSegment(const HeapControlBlock& control, std::size_t segmentIndex) noexcept;
-
-    /// Returns how an address relates to registered heap windows without creating a mapping.
-    FaultAddressResolution probeFaultAddress(const void* address) noexcept;
-
-    /// Resolves a fault address by mapping its committed segment when possible.
-    FaultAddressResolution resolveFaultAddress(void* address) noexcept;
-
-    /// Copies the currently registered heap windows into caller storage.
-    std::size_t snapshotFaultMappedHeapWindows(FaultMappedHeapWindow* windows, std::size_t capacity) noexcept;
-
-    /// Returns the currently registered raw-pointer heap count.
-    std::size_t registeredFaultMappedHeapCount() noexcept;
-
+    MPCABI_END_NAMESPACE
 } // namespace mpcabi::heap
