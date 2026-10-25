@@ -194,6 +194,10 @@ endif()
 target_compile_features(mpcabi_example_tests PRIVATE cxx_std_17)
 target_include_directories(mpcabi_example_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mpcabi_example_tests PRIVATE mpcabi_test_main)
+# Its cleanup calls shm_unlink, which glibc before 2.34 keeps in librt, and it links no mpcabi target.
+if(NOT WIN32 AND NOT MPCABI_SHM_OPEN_IN_LIBC)
+    target_link_libraries(mpcabi_example_tests PRIVATE rt)
+endif()
 mpcabi_apply_warnings(mpcabi_example_tests)
 mpcabi_apply_coverage(mpcabi_example_tests)
 set(MPCABI_EXAMPLES_DIR ${PROJECT_SOURCE_DIR}/examples)
@@ -305,8 +309,9 @@ else()
                        mpcabi_c_facade_python_exit_tests)
 endif()
 
-# The code that pages and headers show, in tests/docs: C++ in one executable, C built as C99.
-mpcabi_add_library_test(mpcabi_doc_snippet_tests docs docs/callbacks.cpp docs/defaults.cpp docs/migration.cpp
+# The code that pages and headers show, in tests/docs: C++ in one executable, C built as C99. The C++ snippets open
+# heaps, so they carry the heap label, which the tsan preset leaves out.
+mpcabi_add_library_test(mpcabi_doc_snippet_tests "docs;heap" docs/callbacks.cpp docs/defaults.cpp docs/migration.cpp
                         docs/pass_buffers.cpp docs/permissions.cpp docs/sharp_bits.cpp)
 target_link_libraries(mpcabi_doc_snippet_tests PRIVATE mpcabi::rpc mpcabi::heap)
 add_executable(mpcabi_doc_c_snippet_tests docs/c_api.c)
