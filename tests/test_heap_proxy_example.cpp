@@ -242,33 +242,42 @@ TEST(HeapProxyExample, ProxyAcceptsATextInASegmentAddedAfterItOpenedTheHeap)
     {
         return;
     }
-    const std::string prefix = uniqueName("segment");
-    ServerPeer owner{"owner", prefix};
-    ServerPeer proxy{"proxy", prefix};
-    // The proxy serves once it opened the heap, which then has one segment.
-    rpc::Client client = rpc::connect((prefix + ".proxy").c_str());
-    mpcabi::heap::ClientHeap heap{prefix.c_str()};
-    rpc::Client toOwner = rpc::connect((prefix + ".owner").c_str());
-    const auto allocate = toOwner.get<HeapProxyAllocateText>("allocate_text");
-    // Two texts of 40000 bytes do not fit in one segment of 64 KiB: the owner adds segment 1 for the second.
-    const std::string big(40000U, 'x');
-    char* const first = allocate(HeapProxyStackString{big.c_str(), big.size()});
-    char* const second = allocate(HeapProxyStackString{big.c_str(), big.size()});
-    require((first != nullptr) && (second != nullptr), "allocate_text failed");
-    const std::uintptr_t offset =
-        reinterpret_cast<std::uintptr_t>(second) - reinterpret_cast<std::uintptr_t>(heap.heap().fixedBaseAddress());
-    require(offset / heap.heap().segmentBytes() == 1U, "the second text is not in segment 1");
-    const rpc::CallbackGuard<HeapProxyPrintLine> printLine =
-        client.registerCallbackWithGuard<HeapProxyPrintLine>("HeapProxyPrintLine", &ignoreLine);
-    const int result = client.get<HeapProxyFoo>("foo")(HeapProxyStackString{"stack", 5U}, second, printLine.get());
-    require(result == 40005, "foo returned " + std::to_string(result));
-    const auto freeText = toOwner.get<HeapProxyFreeText>("free_text");
-    require((freeText(first) == 0) && (freeText(second) == 0), "free_text failed");
-    toOwner.close();
-    // Stops the owner too.
-    require(client.get<HeapProxyStop>("stop")() == 0, "the proxy did not stop");
-    proxy.waitSuccessful();
-    owner.waitSuccessful();
+    // Each text travels on the owner's call stack, which MPCABI_MAX_STACK_BYTES below 64 KiB cannot hold.
+    if constexpr (rpc::MaxStackBytes < 65536U)
+    {
+        std::printf("SKIPPED HeapProxyExample.ProxyAcceptsATextInASegmentAddedAfterItOpenedTheHeap: "
+                    "MPCABI_MAX_STACK_BYTES is below 64 KiB\n");
+    }
+    else
+    {
+        const std::string prefix = uniqueName("segment");
+        ServerPeer owner{"owner", prefix};
+        ServerPeer proxy{"proxy", prefix};
+        // The proxy serves once it opened the heap, which then has one segment.
+        rpc::Client client = rpc::connect((prefix + ".proxy").c_str());
+        mpcabi::heap::ClientHeap heap{prefix.c_str()};
+        rpc::Client toOwner = rpc::connect((prefix + ".owner").c_str());
+        const auto allocate = toOwner.get<HeapProxyAllocateText>("allocate_text");
+        // Two texts of 40000 bytes do not fit in one segment of 64 KiB: the owner adds segment 1 for the second.
+        const std::string big(40000U, 'x');
+        char* const first = allocate(HeapProxyStackString{big.c_str(), big.size()});
+        char* const second = allocate(HeapProxyStackString{big.c_str(), big.size()});
+        require((first != nullptr) && (second != nullptr), "allocate_text failed");
+        const std::uintptr_t offset =
+            reinterpret_cast<std::uintptr_t>(second) - reinterpret_cast<std::uintptr_t>(heap.heap().fixedBaseAddress());
+        require(offset / heap.heap().segmentBytes() == 1U, "the second text is not in segment 1");
+        const rpc::CallbackGuard<HeapProxyPrintLine> printLine =
+            client.registerCallbackWithGuard<HeapProxyPrintLine>("HeapProxyPrintLine", &ignoreLine);
+        const int result = client.get<HeapProxyFoo>("foo")(HeapProxyStackString{"stack", 5U}, second, printLine.get());
+        require(result == 40005, "foo returned " + std::to_string(result));
+        const auto freeText = toOwner.get<HeapProxyFreeText>("free_text");
+        require((freeText(first) == 0) && (freeText(second) == 0), "free_text failed");
+        toOwner.close();
+        // Stops the owner too.
+        require(client.get<HeapProxyStop>("stop")() == 0, "the proxy did not stop");
+        proxy.waitSuccessful();
+        owner.waitSuccessful();
+    }
 }
 
 #if !defined(_WIN32)
