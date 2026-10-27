@@ -157,9 +157,9 @@ namespace mpcabi::rpc
     };
 } // namespace mpcabi::rpc
 
-TEST(HeapProxyExample, ClientPrintsTheResultOfFoo)
+TEST(HeapProxyExample, ClientPrintsTheResultOfMeasureTexts)
 {
-    if (mpcabi::test::skipWithoutFaultBackend("HeapProxyExample.ClientPrintsTheResultOfFoo"))
+    if (mpcabi::test::skipWithoutFaultBackend("HeapProxyExample.ClientPrintsTheResultOfMeasureTexts"))
     {
         return;
     }
@@ -201,8 +201,9 @@ TEST(HeapProxyExample, ProxyReturnsAnErrorCodeOnceTheOwnerIsGone)
     owner.waitSuccessful();
     const rpc::CallbackGuard<HeapProxyPrintLine> printLine =
         client.registerCallbackWithGuard<HeapProxyPrintLine>("HeapProxyPrintLine", &ignoreLine);
-    const int result = client.get<HeapProxyFoo>("foo")(HeapProxyStackString{"stack", 5U}, text, printLine.get());
-    require(result == HEAP_PROXY_OWNER_FAILED, "foo returned " + std::to_string(result));
+    const int result =
+        client.get<HeapProxyMeasureTexts>("measure_texts")(HeapProxyStackString{"stack", 5U}, text, printLine.get());
+    require(result == HEAP_PROXY_OWNER_FAILED, "measure_texts returned " + std::to_string(result));
     heap.free(text);
     require(client.get<HeapProxyStop>("stop")() == 0, "the proxy did not stop");
     proxy.waitSuccessful();
@@ -268,8 +269,9 @@ TEST(HeapProxyExample, ProxyAcceptsATextInASegmentAddedAfterItOpenedTheHeap)
         require(offset / heap.heap().segmentBytes() == 1U, "the second text is not in segment 1");
         const rpc::CallbackGuard<HeapProxyPrintLine> printLine =
             client.registerCallbackWithGuard<HeapProxyPrintLine>("HeapProxyPrintLine", &ignoreLine);
-        const int result = client.get<HeapProxyFoo>("foo")(HeapProxyStackString{"stack", 5U}, second, printLine.get());
-        require(result == 40005, "foo returned " + std::to_string(result));
+        const int result = client.get<HeapProxyMeasureTexts>("measure_texts")(HeapProxyStackString{"stack", 5U}, second,
+                                                                              printLine.get());
+        require(result == 40005, "measure_texts returned " + std::to_string(result));
         const auto freeText = toOwner.get<HeapProxyFreeText>("free_text");
         require((freeText(first) == 0) && (freeText(second) == 0), "free_text failed");
         toOwner.close();

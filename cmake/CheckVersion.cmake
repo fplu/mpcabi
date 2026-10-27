@@ -1,9 +1,10 @@
 # The version lives in include/mpcabi/version.hpp. Included before project(), this file sets MPCABI_VERSION and
 # fails when the macros there disagree. As a script it also checks the examples and CHANGELOG.md:
 #   cmake [-DMPCABI_RELEASE_TAG=vX.Y.Z] -P cmake/CheckVersion.cmake
-# A find_package(mpcabi X.Y ...) in examples/*/CMakeLists.txt must ask for this major.minor. Without a tag, the first
-# "## " heading must be Unreleased, bracketed or not, or "[X.Y.Z] - YYYY-MM-DD" of this version. With a tag, the tag
-# must be v<version> and the newest "## [X.Y.Z] - YYYY-MM-DD" heading must name it.
+# A find_package(mpcabi X.Y ...) in examples/*/CMakeLists.txt and tests/config/consumer/CMakeLists.txt, and the
+# mpcabi>=X.Y of tests/package_consumer/CMakeLists.txt, must ask for this major.minor. Without a tag, the first "## "
+# heading must be Unreleased, bracketed or not, or "[X.Y.Z] - YYYY-MM-DD" of this version. With a tag, the tag must be
+# v<version> and the newest "## [X.Y.Z] - YYYY-MM-DD" heading must name it.
 cmake_policy(VERSION 3.25)
 
 function(mpcabi_read_version)
@@ -38,11 +39,13 @@ string(REGEX MATCH "^[0-9]+\\.[0-9]+" major_minor "${MPCABI_VERSION}")
 string(REPLACE "." "\\." major_minor_regex "${major_minor}")
 cmake_path(SET examples_dir NORMALIZE "${CMAKE_CURRENT_LIST_DIR}/../examples")
 file(GLOB examples "${examples_dir}/*/CMakeLists.txt")
+list(APPEND examples "${CMAKE_CURRENT_LIST_DIR}/../tests/config/consumer/CMakeLists.txt"
+     "${CMAKE_CURRENT_LIST_DIR}/../tests/package_consumer/CMakeLists.txt")
 foreach(example IN LISTS examples)
-    file(STRINGS "${example}" requests REGEX "find_package\\(mpcabi [0-9]")
+    file(STRINGS "${example}" requests REGEX "find_package\\(mpcabi [0-9]|mpcabi>=[0-9]")
     foreach(request IN LISTS requests)
         string(STRIP "${request}" request)
-        if(NOT request MATCHES "find_package\\(mpcabi ${major_minor_regex}[^0-9]")
+        if(NOT request MATCHES "(find_package\\(mpcabi |mpcabi>=)${major_minor_regex}[^0-9]")
             message(FATAL_ERROR "${example}: '${request}' does not ask for mpcabi ${major_minor}")
         endif()
     endforeach()

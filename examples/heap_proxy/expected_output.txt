@@ -1,2 +1,2 @@
 print_line: a text that the owner allocated
-foo returned 87
+measure_texts returned 87

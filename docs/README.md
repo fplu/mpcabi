@@ -5,15 +5,14 @@ mpcabi calls functions in another process on the same machine, through shared me
 ## Start here
 
 - [Getting started](getting-started.md): how do I build mpcabi and call a function in another process?
+- [Examples](../examples/README.md): which programs can I run, and what does each one show?
 - [Sharp bits](sharp-bits.md): which behaviors surprise C++ programmers new to mpcabi?
 - [Frequently asked questions](faq.md): is mpcabi a network RPC library, a sandbox, usable from C?
 - [Troubleshooting](troubleshooting.md): what does this error mean, and how do I fix it?
-- [How to corrupt a shared heap or break a connection](how-to-corrupt.md): what outside the API damages a heap or a
-  connection?
 
 ## How-to guides
 
-- [How to run a C library in another process](guides/wrap-a-c-api.md)
+- [How to run a library in another process](guides/wrap-a-c-api.md)
 - [How to pass a buffer and get results back](guides/pass-buffers.md)
 - [How to pass large data through the shared heap](guides/shared-heap.md)
 - [How to receive callbacks from the server](guides/callbacks.md)
@@ -39,6 +38,8 @@ mpcabi calls functions in another process on the same machine, through shared me
 - [Limits](reference/limits.md): which limits apply, with which defaults and ranges?
 - [Platforms](reference/platforms.md): which systems and compilers work, and how do Windows and Linux differ?
 - [Compatibility](reference/compatibility.md): what may a release change, and how do processes check their versions?
+- [What damages a shared heap or a connection](how-to-corrupt.md): what can other processes and the system do outside
+  the API, and how do I prevent it?
 - [API reference](https://fplu.github.io/mpcabi/): what does each public declaration do? It
   [builds](reference/api.md#building-the-api-reference) from the headers too.
 

@@ -43,7 +43,7 @@ cmake --build build/bench --target mpcabi_rpc_benchmark mpcabi_wait_word_benchma
 The [Performance](../README.md#performance) section of the README gives seven cases and names the machine. The other
 cases follow, from the same runs, in mean microseconds per call, or in calls per second where the case says so.
 
-| Case | Windows | Linux | Linux, userfaultfd |
+| Case | Windows | WSL2, signal | WSL2, userfaultfd (default) |
 |---|---:|---:|---:|
 | in-process call (reference), calls/s | 887326406 | 797919382 | 731511902 |
 | copy in 64 B | 11.00 | 59.63 | 60.31 |
@@ -60,10 +60,8 @@ cases follow, from the same runs, in mean microseconds per call, or in calls per
 | in-process sum 1 MiB (reference) | 253.59 | 474.16 | 272.68 |
 | shared heap 1 MiB | 268.22 | 178.35 | 170.58 |
 | in-process sum 16 MiB (reference) | 3984.02 | 7699.43 | 3877.12 |
-| 1 sessions in parallel, add(), calls/s | 97935 | 16669 | 17042 |
 | 2 sessions in parallel, add(), calls/s | 159840 | 31941 | 32479 |
 | 4 sessions in parallel, add(), calls/s | 307371 | 59864 | 61016 |
-| 1 threads on one connection, add(), calls/s | 94308 | 16980 | 17047 |
 | 2 threads on one connection, add(), calls/s | 160746 | 32279 | 32072 |
 | 4 threads on one connection, add(), calls/s | 310027 | 57529 | 60860 |
 | 8 threads on one connection, add(), calls/s | 527515 | 570932 | 515653 |
@@ -71,10 +69,14 @@ cases follow, from the same runs, in mean microseconds per call, or in calls per
 
 Wait word round trips, in mean microseconds:
 
-| Mode | Windows | Linux |
+| Mode | Windows | WSL2 |
 |---|---:|---:|
 | `SingleSleeper` | 6.20 | 55.78 |
 | `Broadcast` | 23.70 | 51.66 |
+
+In WSL2, a wait word round trip takes about 55 of the 60 microseconds of an empty call, which wakes the server and then
+the client. The reference rows, which do not use mpcabi, differ up to 2x between the two WSL2 runs, so compare the
+backends with care.
 
 ## Method
 

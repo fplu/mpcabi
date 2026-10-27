@@ -75,6 +75,8 @@ Mailbox state word, one per direction of a link: FULL 1, CLOSED 2, STOPPING 4.
   the header out, checks the copy, copies the payload with the checked values, then clears FULL.
 - CLOSED with an empty mailbox fails the wait with `TransportError` (`Closed`). STOPPING with an empty mailbox ends an
   idle server thread.
+- A call with a timeout sleeps until its deadline. Past it, an empty mailbox or a nested request makes the caller close
+  the link, then its `Client` as `close()` does, and fail with `Timeout`; a later reply is dropped.
 
 A thread that waits for a reply at depth d runs a request at depth d + 1 on itself and returns on its reply at depth d;
 anything else breaks the link.

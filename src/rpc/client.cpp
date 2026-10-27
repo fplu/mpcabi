@@ -4,6 +4,7 @@
 #include "client_internal.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -244,7 +245,8 @@ namespace mpcabi::rpc::detail
         return interned->c_str();
     }
 
-    std::size_t ClientCore::bindTrampoline(TrampolinePool& pool, const char* const name)
+    std::size_t ClientCore::bindTrampoline(TrampolinePool& pool, const char* const name, const FunctionBytes& standIn,
+                                           const std::chrono::milliseconds timeout)
     {
         const thread::LocalMutexGuard lock{mutex_};
         const char* const interned = internLocked(name);
@@ -252,7 +254,7 @@ namespace mpcabi::rpc::detail
         {
             pools_.push_back(&pool);
         }
-        const BoundSlot slot = pool.bind(weak_from_this(), serial_, interned);
+        const BoundSlot slot = pool.bind(weak_from_this(), serial_, interned, standIn, timeout);
         if (slot.added)
         {
             ++boundTrampolines_;
@@ -646,16 +648,21 @@ namespace mpcabi::rpc::detail
         return core.stats();
     }
 
-    std::size_t bindTrampoline(TrampolinePool& pool, ClientCore* const core, const char* const name)
+    std::size_t bindTrampoline(TrampolinePool& pool, ClientCore* const core, const char* const name,
+                               const FunctionBytes& standIn, const std::chrono::milliseconds timeout)
     {
         try
         {
             validateFunctionName(name);
+            if (timeout != NoTimeout)
+            {
+                validateDuration(timeout, ("the timeout of function \"" + std::string{name} + "\"").c_str());
+            }
             if (core == nullptr)
             {
                 failEmptyClient(name);
             }
-            return core->bindTrampoline(pool, name);
+            return core->bindTrampoline(pool, name, standIn, timeout);
         }
         catch (...)
         {
@@ -695,7 +702,7 @@ namespace mpcabi::rpc::detail
             }
             validateFunctionName(name);
             ClientCore& target = *core;
-            return TrampolineTarget{std::move(core), &target.connection(), &target, name};
+            return TrampolineTarget{std::move(core), &target.connection(), &target, name, NoTimeout};
         }
         catch (...)
         {

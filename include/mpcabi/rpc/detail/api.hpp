@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -43,6 +44,9 @@ namespace mpcabi::rpc::detail
 
     /// Every flag a request may carry.
     constexpr std::uint32_t MessageKnownFlags = MessageCopyBack;
+
+    /// The timeout of a call that waits for its reply without a time limit.
+    constexpr std::chrono::milliseconds NoTimeout = (std::chrono::milliseconds::max)();
 
     /// Identity of a process as the shared objects record it: os::ProcessIdentity with fixed-width fields. A field is
     /// 0 when the recording process did not know it.
@@ -385,14 +389,15 @@ namespace mpcabi::rpc::detail
     /// RpcError Exhausted when memory runs out, and TransportError Closed in a fork child.
     MPCABI_API CallStacksLease acquireCallStacks(Connection& connection);
 
-    /// Sends a request on `connection` and waits for its reply, with no deadline: the wait ends early only when the
-    /// connection closes or the peer dies. The request goes on the link of the innermost request this thread is
-    /// dispatching for the connection (nested), or else on the thread's own link, which the first call of the thread
-    /// creates within the handshake timeout: a call link on a client connection, a callback link on a server
-    /// connection. Requests the peer sends while it serves this one run on this thread, through the connection's
-    /// handler, before the reply comes. `arguments` and the stacks of `reply` hold the connection's stack size
-    /// (negotiatedStackBytes()); `arguments` travels as the request's region A. The reply's return value lands in
-    /// reply.result and, with MessageCopyBack, the arguments as the peer left them in reply.returnedArguments.
+    /// Sends a request on `connection` and waits for its reply, at most `timeout` from the send unless it is NoTimeout:
+    /// the wait ends early only when the connection closes or the peer dies. The request goes on the link of the
+    /// innermost request this thread is dispatching for the connection (nested), or else on the thread's own link,
+    /// which the first call of the thread creates within the handshake timeout: a call link on a client connection, a
+    /// callback link on a server connection. Requests the peer sends while it serves this one run on this thread,
+    /// through the connection's handler, before the reply comes. `arguments` and the stacks of `reply` hold the
+    /// connection's stack size (negotiatedStackBytes()); `arguments` travels as the request's region A. The reply's
+    /// return value lands in reply.result and, with MessageCopyBack, the arguments as the peer left them in
+    /// reply.returnedArguments.
     ///
     /// Throws, without sending anything: RpcError InvalidArgument for an invalid request or stacks of another size,
     /// RpcError RuntimeError on an exiting thread or a watcher thread, or on a server connection whose client
@@ -404,7 +409,12 @@ namespace mpcabi::rpc::detail
     /// binds no such function, TransportError Closed when the connection closed ("outcome unknown"), the server stops
     /// or the callback was released, TransportError ProtocolMismatch when the peer broke the protocol, which closes the
     /// link.
-    MPCABI_API void call(Connection& connection, const RequestHead& head, SharedStack& arguments, CallStacks& reply);
+    ///
+    /// Returns true once the reply arrived, and false, after closing the link, when `timeout` passed first. A reply
+    /// already in the mailbox then still counts; a nested request is not served once `timeout` passed, and a handler
+    /// that runs on this thread is never cut short.
+    MPCABI_API bool call(Connection& connection, const RequestHead& head, SharedStack& arguments, CallStacks& reply,
+                         std::chrono::milliseconds timeout = NoTimeout);
 
     /// Context of the innermost request the calling thread dispatches, else the one setContextOverride() set.
     MPCABI_API void* currentContext() noexcept;

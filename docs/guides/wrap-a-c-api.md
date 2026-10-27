@@ -1,16 +1,17 @@
-# How to run a C library in another process
+# How to run a library in another process
 
-The code comes from the [vector_math example](../../examples/vector_math), whose engine stands for the library.
+The code comes from the [vector_math example](../../examples/vector_math), whose engine stands for the library. Its
+header declares a C-style API in C++: free functions, an opaque handle and C++ exceptions.
 
-## Keep the C header
+## Keep the library's header
 
-Callers include the library's header and nothing of mpcabi. Link them with the local implementation or with the remote
-facade, never both. The header states what the remote facade needs
-([vector_math.hpp](../../examples/vector_math/vector_math.hpp)):
+Callers include the library's header and nothing of mpcabi. Link them with the local implementation, which calls the
+library, or with the remote facade, which calls it in a server process, never both. The header states what the remote
+facade needs ([vector_math.hpp](../../examples/vector_math/vector_math.hpp)):
 
 <!-- snippet: examples/vector_math/vector_math.hpp#lifetime -->
 ```cpp
-/// Remote mode connects to the server of config.endpoint, opens its heap config.heapName and registers
+/// Remote mode opens the server's heap config.heapName, connects to the server of config.endpoint and registers
 /// config.onRange and config.predicate, the only callbacks that visit_ranges_until() and find_first() then take.
 void initialize(const ClientConfig& config);
 
@@ -34,20 +35,23 @@ std::uint32_t get_at(const VectorFile file, const std::size_t index)
 
 ## Write the remote facade
 
-The facade implements the header with the function pointers of a `Client`. Keep everything it holds in one object that
+The facade implements the header with the function pointers of a `Client`, one for each wire function: the functions
+that the server binds, declared in namespace `wire` of
+[vector_math_wire.hpp](../../examples/vector_math/vector_math_wire.hpp). Keep everything it holds in one object that
 `initialize()` creates and `shutdown()` destroys
-([vector_math_remote.cpp](../../examples/vector_math/vector_math_remote.cpp)):
+([vector_math_remote.cpp](../../examples/vector_math/vector_math_remote.cpp)), and open the heap before you connect:
 
 <!-- snippet: examples/vector_math/vector_math_remote.cpp#remote-state -->
 ```cpp
-/// What the remote API holds from initialize() to shutdown(). Members go in reverse order, so the callback
-/// registrations end while the connection is open.
+/// What the remote API holds from initialize() to shutdown(). Members are built in order, so the heap opens
+/// before connect() maps anything, and destroyed in reverse order, so the callback registrations end while the
+/// connection is open.
 struct Remote final
 {
     explicit Remote(const ClientConfig& config);
 
-    rpc::Client client;
     mpcabi::heap::ClientHeap heap;
+    rpc::Client client;
     OnRange onRange;
     Predicate predicate;
     wire::OpenVector openVector;
@@ -92,133 +96,8 @@ void shutdown() noexcept
 ```
 
 `Client::close()` must not run in a static destructor of a DLL
-([sharp bit 16](../sharp-bits.md#16-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)),
+([sharp bit 12](../sharp-bits.md#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)),
 hence the plain pointer.
-
-## Return statuses at the C boundary
-
-What a server function throws reaches the client as `RemoteError`, whatever its type
-([sharp bit 6](../sharp-bits.md#6-exception-types-do-not-cross-processes)). Turn the library's exceptions into statuses
-on the server ([server.cpp](../../examples/vector_math/server.cpp)):
-
-<!-- snippet: examples/vector_math/server.cpp#statuses -->
-```cpp
-/// Runs `body` and returns its status: the exceptions of the engine stop here, as statuses that cross the process
-/// boundary.
-template <typename TBody>
-wire::Status guarded(const TBody& body) noexcept
-{
-    try
-    {
-        body();
-        return wire::Status::Ok;
-    }
-    catch (const std::out_of_range&)
-    {
-        return wire::Status::OutOfRange;
-    }
-    catch (const std::invalid_argument&)
-    {
-        return wire::Status::InvalidArgument;
-    }
-    catch (...)
-    {
-        return wire::Status::Failed;
-    }
-}
-
-/// guarded() that stores what `body` returns in `result`, the room the client made for one value.
-template <typename T, typename TBody>
-wire::Status guarded(const wire::Out<T> result, const TBody& body) noexcept
-{
-    return guarded(
-        [&]
-        {
-            if (result.count != 1U)
-            {
-                throw std::invalid_argument{"the call has no room for one result"};
-            }
-            *result.data = body();
-        });
-}
-
-wire::Status get_at(const wire::FileId file, const std::size_t index, const wire::Out<std::uint32_t> value)
-{
-    return guarded(value, [&] { return engine::get_at(gFiles->get(file).get(), index); });
-}
-```
-
-Turn the statuses back into exceptions in the facade:
-
-<!-- snippet: examples/vector_math/vector_math_remote.cpp#check -->
-```cpp
-/// Throws what the engine threw on the server, or the RpcError of a call that failed.
-void check(const wire::Status status)
-{
-    switch (status)
-    {
-    case wire::Status::Ok:
-        return;
-    case wire::Status::OutOfRange:
-        throw std::out_of_range{"vector range is out of bounds"};
-    case wire::Status::InvalidArgument:
-        throw std::invalid_argument{"invalid vector argument or file"};
-    case wire::Status::CallFailed:
-        // The policy value says that the call failed; the last error of this thread says why.
-        throw rpc::RpcError{mpcabi::lastErrorCode(), mpcabi::lastErrorMessage()};
-    default:
-        throw std::runtime_error{"the vector server failed"};
-    }
-}
-```
-
-## Use `noexcept` pointer types and the last error
-
-Declare the wire functions as `noexcept` pointer types. A failed call through one records the failure as the thread's
-last error and returns `CallbackPolicy<T>::onFailure()` instead of throwing
-([errors](../reference/errors.md#handler-exceptions-and-the-policy-value)); give that value a status of its own
-([vector_math_wire.hpp](../../examples/vector_math/vector_math_wire.hpp)):
-
-<!-- snippet: examples/vector_math/vector_math_wire.hpp#status -->
-```cpp
-/// What each wire function returns: the server turns the engine's exceptions into statuses, and the client throws
-/// the same types again.
-enum class Status : std::int32_t
-{
-    Ok = 0,
-    OutOfRange = 1,      ///< std::out_of_range
-    InvalidArgument = 2, ///< std::invalid_argument, also for a file that the caller's connection did not open
-    Failed = 3,          ///< another exception
-    CallFailed = 4       ///< the call failed, as lastErrorCode() says (CallbackPolicy below)
-};
-```
-
-<!-- snippet: examples/vector_math/vector_math_wire.hpp#policy -->
-```cpp
-// A failed call through a wire function pointer returns CallFailed instead of throwing.
-template <typename... TParameters>
-struct CallbackPolicy<vector_math::wire::Status (*)(TParameters...) noexcept>
-{
-    static vector_math::wire::Status onFailure(LastErrorCode /*code*/, const char* /*message*/) noexcept
-    {
-        return vector_math::wire::Status::CallFailed;
-    }
-};
-```
-
-A `noexcept` function of the header then needs no `try`:
-
-<!-- snippet: examples/vector_math/vector_math_remote.cpp#close-vector -->
-```cpp
-void close_vector(const VectorFile file) noexcept
-{
-    if (gRemote != nullptr)
-    {
-        // A noexcept pointer: a failed call returns CallFailed instead of throwing.
-        static_cast<void>(gRemote->closeVector(id(file)));
-    }
-}
-```
 
 ## Pass handles as ids
 
@@ -332,10 +211,144 @@ wire::FileId id(const VectorFile file) noexcept
 }
 ```
 
+## Return statuses across processes
+
+What a server function throws reaches the client as `RemoteError`, whatever its type
+([sharp bit 6](../sharp-bits.md#6-exception-types-do-not-cross-processes)). Have each wire function return a status
+instead ([vector_math_wire.hpp](../../examples/vector_math/vector_math_wire.hpp)):
+
+<!-- snippet: examples/vector_math/vector_math_wire.hpp#status -->
+```cpp
+/// What each wire function returns: the server turns the engine's exceptions into statuses, and the client throws
+/// the same types again.
+enum class Status : std::int32_t
+{
+    Ok = 0,
+    OutOfRange = 1,      ///< std::out_of_range
+    InvalidArgument = 2, ///< std::invalid_argument, also for a file that the caller's connection did not open
+    Failed = 3,          ///< another exception
+    CallFailed = 4       ///< the call failed, as lastErrorCode() says (FailureValue below)
+};
+```
+
+The server turns the library's exceptions into statuses ([server.cpp](../../examples/vector_math/server.cpp)). A
+`wire::Out<T>` parameter is room for a result, which comes back to the client ([pass buffers](#pass-buffers)):
+
+<!-- snippet: examples/vector_math/server.cpp#statuses -->
+```cpp
+/// Runs `body` and returns its status: the exceptions of the engine stop here, as statuses that cross the process
+/// boundary.
+template <typename TBody>
+wire::Status guarded(const TBody& body) noexcept
+{
+    try
+    {
+        body();
+        return wire::Status::Ok;
+    }
+    catch (const std::out_of_range&)
+    {
+        return wire::Status::OutOfRange;
+    }
+    catch (const std::invalid_argument&)
+    {
+        return wire::Status::InvalidArgument;
+    }
+    catch (...)
+    {
+        return wire::Status::Failed;
+    }
+}
+
+/// guarded() that stores what `body` returns in `result`, the room the client made for one value.
+template <typename T, typename TBody>
+wire::Status guarded(const wire::Out<T> result, const TBody& body) noexcept
+{
+    return guarded(
+        [&]
+        {
+            if (result.count != 1U)
+            {
+                throw std::invalid_argument{"the call has no room for one result"};
+            }
+            *result.data = body();
+        });
+}
+
+wire::Status get_at(const wire::FileId file, const std::size_t index, const wire::Out<std::uint32_t> value)
+{
+    return guarded(value, [&] { return engine::get_at(gFiles->get(file).get(), index); });
+}
+```
+
+## Use `noexcept` pointer types and the last error
+
+Declare the wire functions as `noexcept` pointer types. A failed call through one records the failure as the thread's
+last error and, instead of throwing, returns the `FailureValue` of its status type
+([errors](../reference/errors.md#report-failures-through-the-c-prototype)). Give that value a status of its own, here
+`CallFailed`:
+
+<!-- snippet: examples/vector_math/vector_math_wire.hpp#failure-value -->
+```cpp
+// A failed call through a wire function pointer returns CallFailed instead of throwing.
+template <>
+struct FailureValue<vector_math::wire::Status>
+{
+    static vector_math::wire::Status onFailure(LastErrorCode /*code*/) noexcept
+    {
+        return vector_math::wire::Status::CallFailed;
+    }
+};
+```
+
+Specialize `FailureValue`, and the `IpcTypeTraits` below, in namespace `mpcabi::rpc`.
+
+A library whose prototypes the client keeps reports failures through them: through its own status type as above, or,
+when that type is a plain `int` or `long`, through a stand-in for each function
+([errors](../reference/errors.md#stand-ins)).
+
+Turn the statuses back into exceptions in the facade:
+
+<!-- snippet: examples/vector_math/vector_math_remote.cpp#check -->
+```cpp
+/// Throws what the engine threw on the server, or the RpcError of a call that failed.
+void check(const wire::Status status)
+{
+    switch (status)
+    {
+    case wire::Status::Ok:
+        return;
+    case wire::Status::OutOfRange:
+        throw std::out_of_range{"vector range is out of bounds"};
+    case wire::Status::InvalidArgument:
+        throw std::invalid_argument{"invalid vector argument or file"};
+    case wire::Status::CallFailed:
+        // FailureValue<Status> says that the call failed; the last error of this thread says why.
+        throw rpc::RpcError{mpcabi::lastErrorCode(), mpcabi::lastErrorMessage()};
+    default:
+        throw std::runtime_error{"the vector server failed"};
+    }
+}
+```
+
+A `noexcept` function of the header then needs no `try`:
+
+<!-- snippet: examples/vector_math/vector_math_remote.cpp#close-vector -->
+```cpp
+void close_vector(const VectorFile file) noexcept
+{
+    if (gRemote != nullptr)
+    {
+        // A noexcept pointer: a failed call returns CallFailed instead of throwing.
+        static_cast<void>(gRemote->closeVector(id(file)));
+    }
+}
+```
+
 ## Pass buffers
 
 Wrap each buffer in a type whose `IpcTypeTraits` copies it into the call, with a copy-back for results
-([traits](../reference/api.md#header-map)):
+([write a trait](pass-buffers.md#write-a-trait-that-checks-what-it-reads)):
 
 <!-- snippet: examples/vector_math/vector_math_wire.hpp#buffers -->
 ```cpp
@@ -389,7 +402,13 @@ struct IpcTypeTraits<vector_math::wire::Out<T>>
 };
 ```
 
-The facade checks each buffer as the library does, then passes it:
+The traits of `In<T>` and `Text` follow the same pattern without the copy-back, and that of `Text` checks the
+terminator. An adapter reads pushed data with `CallReader::pointer()`, as a server function that takes a
+`RemoteStackAddress` reads it with `currentStackPointer()`
+([pass an input buffer](pass-buffers.md#pass-an-input-buffer)).
+
+The facade checks each buffer as the library does, then passes it. `input()` checks values and wraps them in a
+`wire::In`; `remote()` returns the object that `initialize()` made, or throws:
 
 <!-- snippet: examples/vector_math/vector_math_remote.cpp#pass-buffers -->
 ```cpp
@@ -414,7 +433,7 @@ std::size_t copy_range_to_buffer(const VectorFile file, const std::size_t offset
 }
 ```
 
-The buffers of a call must fit in its stack, `ServerOptions::stackBytes`
+The buffers of a call must fit in its stack, `ServerOptions::stackBytes`, 64 KiB by default
 ([limits](../reference/limits.md#runtime-defaults)), or the call fails with `Exhausted`;
 [how to pass a buffer and get results back](pass-buffers.md) shows the other ways.
 
@@ -459,6 +478,7 @@ const std::uint32_t* load_range(const VectorFile file, const std::size_t offset,
     const std::uint32_t* range = nullptr;
     check(state.loadRange(id(file), offset, count, {&range, 1U}));
     // The server allocated the range in its heap, which this process maps at the same address.
+    // heap() returns the SharedHeap that ClientHeap wraps, which has contains().
     if ((range != nullptr) && !state.heap.heap().contains(range))
     {
         throw std::runtime_error{"the server returned a range outside its heap"};
@@ -470,7 +490,7 @@ void free_range(const std::uint32_t* const values) noexcept
 {
     if (gRemote != nullptr)
     {
-        // Any process that maps the heap may free its blocks.
+        // Any process that maps the heap may free its blocks. free takes a non-const pointer, as std::free does.
         gRemote->heap.free(const_cast<std::uint32_t*>(values));
     }
 }
@@ -480,7 +500,8 @@ void free_range(const std::uint32_t* const values) noexcept
 
 ## Receive callbacks
 
-Register each callback once in `initialize()`, paired with the caller's function:
+Register each callback once in `initialize()`, paired with the caller's function. `keepCallbackFailure()` keeps the
+first exception of a call's handlers in `tCallbackFailure`, a `thread_local`:
 
 <!-- snippet: examples/vector_math/vector_math_remote.cpp#register-callbacks -->
 ```cpp
@@ -505,6 +526,9 @@ if (onRange != nullptr)
         });
 }
 ```
+
+`requireRegistered()` throws `std::invalid_argument` unless `initialize()` registered the callback, and
+`rethrowCallbackFailure()` throws the kept exception:
 
 <!-- snippet: examples/vector_math/vector_math_remote.cpp#visit -->
 ```cpp

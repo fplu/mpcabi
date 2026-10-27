@@ -38,6 +38,10 @@ Every process that maps a heap can write all of it: mpcabi checks its own data i
 The functions follow the [error contract](errors.md#error-contract), and `mpcabi_status_string()` names a status. The
 functions of `library.h`, the heap limits and the status functions cannot fail.
 
+`mpcabi_heap_malloc()` and `mpcabi_heap_calloc()` return NULL on failure, as `malloc()` and `calloc()` do, for code
+written around those. `mpcabi_heap_alloc()` and `mpcabi_heap_alloc_zeroed()` return the status, as every other heap
+function that can fail does, and store the pointer: prefer them where you branch on the status.
+
 ## Thread safety and handle ownership
 
 A handle from `mpcabi_heap_create()` or `mpcabi_heap_open()` belongs to the caller until `mpcabi_heap_close()`, which
@@ -62,15 +66,16 @@ it. A project in C alone links `mpcabi::heap`, as the
 |---|---|---|
 | `MPCABI_API` | `mpcabi/export.h`, generated | empty in a static mpcabi; in a shared one, `__declspec(dllexport)` while mpcabi builds and `__declspec(dllimport)` elsewhere on Windows, `__attribute__((visibility("default")))` on Linux |
 | `MPCABI_SHARED` | `mpcabi/export.h`, generated | 1 in a shared mpcabi, 0 in a static one |
-| `MPCABI_CALL` | `mpcabi/c_api/export.h` | the calling convention of each C function: `__cdecl` on 32-bit Windows, empty on the 64-bit targets that mpcabi builds for |
+| `MPCABI_CALL` | `mpcabi/c_api/export.h` | the calling convention of each C function, empty on the 64-bit targets that mpcabi builds for |
 | `MPCABI_NOEXCEPT` | `mpcabi/c_api/export.h` | `noexcept` in C++, empty in C; no C function throws |
 
 ## Library version
 
 `mpcabi_version()` returns the `MPCABI_VERSION_NUMBER`, `(major << 16) | (minor << 8) | patch`, of the headers that the
 library was built with, `mpcabi_version_string()` their `MPCABI_VERSION_STRING`, and `mpcabi_protocol_version()` the
-wire protocol version. `<mpcabi/c_api.h>` brings in `<mpcabi/version.hpp>`, whose macros are C. A program that loads
-mpcabi at run time compares the major and minor versions ([compatibility](compatibility.md#version-numbers)):
+wire protocol version. `<mpcabi/c_api.h>` includes `<mpcabi/version.hpp>`, which compiles as C: its C++ part is under
+`#ifdef __cplusplus`. A program that loads mpcabi at run time compares the major and minor versions
+([compatibility](compatibility.md#version-numbers)):
 
 <!-- snippet: tests/docs/c_api.c#version-check -->
 ```c

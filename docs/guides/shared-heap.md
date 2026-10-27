@@ -1,55 +1,80 @@
 # How to pass large data through the shared heap
 
-The code comes from the [heap_proxy example](../../examples/heap_proxy), where a client passes the proxy a text in the
-heap of a third process, the owner.
+A shared heap is memory that every process which opens it maps at the same address, so a pointer into it means the same
+in each ([why a fixed address](../concepts/payload-model.md#why-a-fixed-address)). A call passes such a pointer, and the
+data stays in place: nothing is copied. The code comes from the tutorial of
+[getting started](../getting-started.md#improve-performance-with-the-shared-heap), where the server owns the heap and
+the client opens it. The [heap_proxy example](../../examples/heap_proxy) runs three processes, with the heap in a third one.
 
 ## Create the heap in the owner
 
-Create the heap with `ServerHeap` before the `Server`, so that it exists for every client that connected
-([main types](../reference/api.md#main-types), [peer.cpp](../../examples/heap_proxy/peer.cpp)):
+The owner creates the heap with `ServerHeap` and is the only process that adds segments to it; in the tutorial, the
+server. Create the heap before the `Server`, so that it exists for every client that connected
+([examples/tutorial/server.cpp](../../examples/tutorial/server.cpp)):
 
-<!-- snippet: examples/heap_proxy/peer.cpp#owner-main -->
+<!-- snippet: examples/tutorial/server.cpp#heap -->
 ```cpp
-int runOwner(const Names& names)
-{
-    examples::StopSignals stopSignals; // before anything starts a thread
-    gStopSignals = &stopSignals;
-    // Sizes are multiples of the page size: 64 KiB is one for pages of up to 64 KiB.
-    mpcabi::heap::ServerHeap heap{names.heap.c_str(), 256U << 10U, 64U << 10U, 4U};
-    gOwnerHeap = &heap;
-    rpc::FunctionCollection functions;
-    functions.bind("allocate_text", &allocate_text);
-    functions.bind("free_text", &free_text);
-    functions.bind("stop", &stop_owner);
-    rpc::Server server{names.owner.c_str(), functions};
-    stopSignals.run(server);
-    return EXIT_SUCCESS;
-}
+// Before the Server, so that the heap exists for every client that connected. reservedBytes, 256 KiB, holds 4
+// segments of segmentBytes, 64 KiB, which the server adds as its allocations need them.
+mpcabi::heap::ServerHeap heap{endpoint, 256U << 10U, 64U << 10U};
+gHeap = &heap; // for sum_in_heap
 ```
 
-The heap reserves its whole window at once, and the owner adds segments as its allocations need them, up to the maximum
-count. Sizes that are not multiples of the page size make `ServerHeap` throw `HeapError` (`InvalidArgument`), and an
-unavailable fault backend makes it throw `OsError` ([fault mapping](../concepts/fault-mapping.md)).
+`ServerHeap` takes the heap's name, `reservedBytes` and `segmentBytes`. The heap reserves its window of `reservedBytes`
+at once: the address range that it takes in every process. The owner maps segments of `segmentBytes` into the window
+as its allocations need them. The optional `maxSegments`, `MaxHeapSegmentCount` by default, is the most segments that
+`reservedBytes` may hold. Sizes that are not multiples of the page size make `ServerHeap` throw `HeapError`
+(`InvalidArgument`) ([sizes](../troubleshooting.md#heap-size)), and an unavailable fault backend makes it throw
+`HeapError` (`OsError`) ([fault mapping](../concepts/fault-mapping.md)). `ServerHeap` and `ClientHeap` throw `HeapError`,
+which does not derive from `RpcError`: catch both, or `std::exception` as the tutorial does
+([errors](../reference/errors.md)).
 
 ## Open it in the peer
 
-Open the heap by name with `ClientHeap`, which maps it at the owner's address. If the owner runs already, open the heap
-before you connect: `connect()` maps the connection's objects wherever the system chooses, one of them can take the
-heap's range, and `ClientHeap` then throws `HeapError` (`OsError`)
-([sharp bit 15](../sharp-bits.md#15-open-a-heap-before-you-connect)). If both start together, connect first:
+A peer is any other process that opens the heap, with `ClientHeap`, which maps it at the owner's address. The owner
+need not be an `rpc::Server`, nor a peer an `rpc::Client`. The tutorial client opens the heap before it connects, in
+[examples/tutorial/client.cpp](../../examples/tutorial/client.cpp):
 
-<!-- snippet: examples/heap_proxy/peer.cpp#open-heap -->
+<!-- snippet: examples/tutorial/client.cpp#open-heap -->
 ```cpp
-// connect() waits for the proxy, which starts its Server once it opened the owner's heap.
-rpc::Client proxy = rpc::connect(names.proxy.c_str());
-mpcabi::heap::ClientHeap heap{names.heap.c_str()};
+// The server names its heap after its endpoint. The heap opens first: connect() maps objects where the system
+// chooses, and one of them could take the heap's address range.
+mpcabi::heap::ClientHeap heap = openHeap(endpoint);
+rpc::Client client = rpc::connect(endpoint);
 ```
 
-## Allocate and fill a block
+`ClientHeap` throws `HeapError` (`OsError`) for a heap that does not exist yet:
+
+<!-- snippet: examples/tutorial/client.cpp#wait-for-heap -->
+```cpp
+// Opens heap `name`, trying again for up to 10 s, as connect() waits for its server: the heap does not exist until
+// the server has created it.
+mpcabi::heap::ClientHeap openHeap(const char* const name)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (true)
+    {
+        try
+        {
+            return mpcabi::heap::ClientHeap{name};
+        }
+        catch (const mpcabi::heap::HeapError&)
+        {
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                throw;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        }
+    }
+}
+```
+
+## Allocate a block
 
 `malloc` returns a block in one segment, or null with the reason in the last error; it never throws
 ([errors](../reference/errors.md#error-contract)). A peer's `malloc` never adds a segment, so it fails with `Exhausted`
-once the existing segments are full:
+once the existing segments are full, while the owner's adds one. A client of heap_proxy fills a block:
 
 <!-- snippet: examples/heap_proxy/peer.cpp#client-block -->
 ```cpp
@@ -63,27 +88,59 @@ if (sharedText == nullptr)
 std::memcpy(sharedText, SharedText, sizeof SharedText);
 ```
 
-The owner allocates the same way, adding a segment when none has room:
+## Keep a container in the heap
 
-<!-- snippet: examples/heap_proxy/peer.cpp#allocate-text -->
+`SharedHeapAllocator<T>` (`mpcabi/heap/allocator.hpp`) is a C++17 allocator that takes its storage from a heap, which
+must outlive it. Its `allocate()` throws `std::bad_alloc` where `malloc` returns null. The tutorial client keeps its
+numbers in a `std::vector`:
+
+<!-- snippet: examples/tutorial/client.cpp#sum-in-heap -->
 ```cpp
-// A copy of `text` in the heap; null when the heap has no room, since malloc returns null instead of throwing.
-char* allocate_text(const HeapProxyStackString text) noexcept
-{
-    char* const copy = static_cast<char*>(gOwnerHeap->malloc(text.size + 1U));
-    if (copy != nullptr)
-    {
-        std::memcpy(copy, text.data, text.size + 1U);
-    }
-    return copy;
-}
+// A vector whose numbers lie in the heap, at the same address in both processes; it frees them when it ends.
+// heap() returns the SharedHeap that ClientHeap wraps, which the allocator takes.
+const mpcabi::heap::SharedHeapAllocator<int> allocator{heap.heap()};
+const std::vector<int, mpcabi::heap::SharedHeapAllocator<int>> heapNumbers({1, 2, 3, 4}, allocator);
+// An ordinary function pointer: the call carries the address and the count, never the numbers.
+const auto sumInHeap = client.get<long long (*)(const int*, std::size_t)>("sum_in_heap");
+std::printf("sum of 1 2 3 4 in the heap = %lld\n", sumInHeap(heapNumbers.data(), heapNumbers.size()));
 ```
+
+Only the elements lie in the heap: the vector object, with its pointers, stays in the memory of its process, so pass
+`data()` and `size()`. An element that allocates memory of its own, such as a `std::string`, keeps it out of the heap.
 
 ## Pass the pointer
 
 Pass the block's address as a pointer argument: it travels as an address and means the same in every process that maps
-the heap. The receiver gets what the sender wrote, so check that the pointer lies in the heap and bound each read by the
-end of its segment ([trust model](../../SECURITY.md#trust-model)):
+the heap. The receiver gets what the sender wrote, so check that the pointer lies in the heap and bound each read so
+that it stays there ([trust model](../../SECURITY.md#trust-model)). The tutorial server checks both ends of the numbers:
+
+<!-- snippet: examples/tutorial/server.cpp#sum-in-heap -->
+```cpp
+// Reads the numbers in place, in the heap where the client wrote them.
+long long sum_in_heap(const int* const numbers, const std::size_t count)
+{
+    // The client chose both: check that the numbers fit in one block and lie in the heap. The sum checks no
+    // value, so a client that changes them meanwhile changes only the result.
+    // heap() returns the SharedHeap that ServerHeap wraps, which has contains().
+    const mpcabi::heap::SharedHeap& heap = gHeap->heap();
+    if ((count == 0U) || (count > heap.maxAllocationBytes() / sizeof(int)) || !heap.contains(numbers) ||
+        !heap.contains(numbers + (count - 1U)))
+    {
+        throw std::invalid_argument{"the numbers do not lie in the heap"};
+    }
+    long long total = 0;
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        total += numbers[index];
+    }
+    return total;
+}
+```
+
+Copy heap data out before you check it
+([what your application must do](../../SECURITY.md#what-your-application-must-do)), unless no check rests on it. The
+sum checks no value. heap_proxy's `textLength()` keeps each read in the segment whatever the peer writes meanwhile, and
+its callers use the length only to bound their reads:
 
 <!-- snippet: examples/heap_proxy/peer.cpp#text-length -->
 ```cpp
@@ -103,18 +160,20 @@ std::size_t textLength(const mpcabi::heap::SharedHeap& heap, const char* const t
 
 A segment that the owner added after the receiver opened the heap is mapped on the first access from user code, but
 not by a system call: call `refresh()` before you pass heap memory to one
-([sharp bit 19](../sharp-bits.md#19-system-calls-on-heap-memory-this-process-has-not-mapped-yet)). A callback handler
+([sharp bit 15](../sharp-bits.md#15-system-calls-on-heap-memory-this-process-has-not-mapped-yet)). A callback handler
 checks a pointer with `CallbackCall::resolve()` ([callbacks](callbacks.md)).
 
 ## Free it
 
-Free a block with `free` in any process that maps the heap. A pointer that is not a live allocation is undefined
-behavior, except in the cases that `free` notices, so check a pointer from another process first:
+Free a block with `free` in any process that maps the heap; the tutorial's vector frees its numbers when it ends. A
+pointer that is not a live allocation is undefined behavior, except in the cases that `free` notices, so check a pointer
+from another process first, as the owner of heap_proxy does:
 
 <!-- snippet: examples/heap_proxy/peer.cpp#free-text -->
 ```cpp
 int free_text(char* const text) noexcept
 {
+    // heap() returns the SharedHeap that ServerHeap wraps, which has contains().
     if (!gOwnerHeap->heap().contains(text))
     {
         return -1;
@@ -156,4 +215,5 @@ if (text == NULL)
 memcpy(text, "hello", sizeof "hello");
 const mpcabi_status freed = mpcabi_heap_free(heap, text);
 (void)mpcabi_heap_close(heap);
+return (freed == mpcabi_status_ok) ? 0 : 1;
 ```

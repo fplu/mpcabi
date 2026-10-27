@@ -98,6 +98,7 @@ namespace examples
     }
 #endif
 
+    //! [request-and-run]
     void StopSignals::request() noexcept
     {
         const std::lock_guard<std::mutex> lock{mutex_};
@@ -132,4 +133,5 @@ namespace examples
         const Attachment attachment{*this};
         server.run();
     }
+    //! [request-and-run]
 } // namespace examples

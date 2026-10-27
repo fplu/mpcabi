@@ -61,7 +61,7 @@ The C API checks its own arguments: null handles and outputs, names, sizes and o
 ## What your application must do
 
 - Check every value that a peer sends as input from another program: handles, sizes, indexes, strings and pointers.
-  Keep handles in a table and hand out ids ([wrap a C library](docs/guides/wrap-a-c-api.md#pass-handles-as-ids)).
+  Keep handles in a table and hand out ids ([wrap a library](docs/guides/wrap-a-c-api.md#pass-handles-as-ids)).
 - Copy data out of a heap before you check it: a peer can change it between your check and your use. The data of a
   call is copied out of shared memory before the server function runs.
 - Bound each read and copy by the size that you received or allocated.
@@ -71,19 +71,23 @@ The C API checks its own arguments: null handles and outputs, names, sizes and o
 
 ## Known limits
 
-- A call has no timeout, and mpcabi detects only a peer's death: a peer that lives but never answers keeps the caller
-  waiting ([sharp bit 4](docs/sharp-bits.md#4-a-call-waits-without-a-timeout)).
+- mpcabi detects only a peer's death: a peer that lives but never answers keeps the caller waiting, unless the function
+  pointer has a timeout, whose expiry closes the connection
+  ([sharp bit 4](docs/sharp-bits.md#4-a-call-waits-without-a-timeout)).
 - A client can use up what a server shares among its clients: the 64 connect slots of its listener, its
   `ServerOptions::maxResponderThreads` server threads and the stubs of each callback type.
 - On Linux, a process that can open an object can shrink it, which raises SIGBUS in the processes that use it
-  ([how to corrupt](docs/how-to-corrupt.md#shrinking-a-shared-memory-object)).
+  ([damage](docs/how-to-corrupt.md#shrinking-a-shared-memory-object)).
 - Damage to the data in heap blocks goes unnoticed; damage to the allocator's records retires the heap
-  ([how to corrupt](docs/how-to-corrupt.md#writing-into-heap-or-connection-memory)).
+  ([damage](docs/how-to-corrupt.md#writing-into-heap-or-connection-memory)).
 - Connections map their objects where the system chooses, so a heap opened after connecting can find its address range
-  taken ([sharp bit 15](docs/sharp-bits.md#15-open-a-heap-before-you-connect)).
+  taken ([damage](docs/how-to-corrupt.md#mapping-other-memory-into-a-heap-window)).
+- A server that keeps a callback pointer after its registration ended calls whichever client registers next, so one
+  client's data can reach another client's handler
+  ([sharp bit 9](docs/sharp-bits.md#9-kept-pointers-can-reach-another-connection)).
 
-[How to corrupt a shared heap or break a connection](docs/how-to-corrupt.md) lists what processes and the system can
-do outside the API.
+[What damages a shared heap or a connection](docs/how-to-corrupt.md) lists what processes and the system can do
+outside the API.
 
 ## Scope
 

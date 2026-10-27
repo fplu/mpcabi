@@ -3,15 +3,16 @@
 ## Bump the version
 
 Set `MPCABI_VERSION_MAJOR`, `_MINOR`, `_PATCH`, `_STRING` and `_NUMBER` in `include/mpcabi/version.hpp` and, for a new
-minor release, the version that each `examples/*/CMakeLists.txt` passes to `find_package(mpcabi X.Y ...)`. Then run:
+minor release, the version that each `examples/*/CMakeLists.txt` and `tests/config/consumer/CMakeLists.txt` passes to
+`find_package(mpcabi X.Y ...)`, and the `mpcabi>=X.Y` of `tests/package_consumer/CMakeLists.txt`. Then run:
 
 <!-- run: ci -->
 ```bash
 cmake -P cmake/CheckVersion.cmake
 ```
 
-It fails when the macros disagree, when an example asks for another minor release, or when `CHANGELOG.md` starts with
-neither `## [Unreleased]` nor the `## [X.Y.Z] - YYYY-MM-DD` heading of this version.
+It fails when the macros disagree, when one of these files asks for another minor release, or when `CHANGELOG.md`
+starts with neither `## [Unreleased]` nor the `## [X.Y.Z] - YYYY-MM-DD` heading of this version.
 
 ## Update the CHANGELOG
 

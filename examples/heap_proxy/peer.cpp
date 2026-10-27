@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 // One executable, three roles. The owner creates a shared heap and allocates texts in it. The proxy, a client of the
-// owner, serves foo(): it reads a text of its caller in the heap and calls the caller back with a text that the owner
-// allocated. The client calls foo() through the proxy, then stops both servers.
+// owner, serves measure_texts(): it reads a text of its caller in the heap and calls the caller back with a text that
+// the owner allocated. The client calls measure_texts() through the proxy, then stops both servers.
 // Usage: mpcabi_heap_proxy_peer owner|proxy|client [<prefix>]: the heap is <prefix>, the endpoints are <prefix>.owner
 // and <prefix>.proxy, and the prefix is mpcabi.heap_proxy by default.
 
@@ -11,6 +11,7 @@
 #include "stop_signals.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <mpcabi/heap.hpp>
 #include <mpcabi/rpc.hpp>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -56,11 +58,33 @@ namespace
     }
     //! [text-length]
 
+    // Opens heap `name`, trying again for up to 10 s, as connect() waits for its server: the heap does not exist until
+    // the owner has created it. Peers open it before they connect: connect() maps objects where the system chooses,
+    // and one of them could take the heap's address range.
+    mpcabi::heap::ClientHeap openHeap(const char* const name)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (true)
+        {
+            try
+            {
+                return mpcabi::heap::ClientHeap{name};
+            }
+            catch (const mpcabi::heap::HeapError&)
+            {
+                if (std::chrono::steady_clock::now() >= deadline)
+                {
+                    throw;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{100});
+            }
+        }
+    }
+
     // Set by main() before a Server starts.
     examples::StopSignals* gStopSignals = nullptr;
     mpcabi::heap::ServerHeap* gOwnerHeap = nullptr;
 
-    //! [allocate-text]
     // A copy of `text` in the heap; null when the heap has no room, since malloc returns null instead of throwing.
     char* allocate_text(const HeapProxyStackString text) noexcept
     {
@@ -71,11 +95,11 @@ namespace
         }
         return copy;
     }
-    //! [allocate-text]
 
     //! [free-text]
     int free_text(char* const text) noexcept
     {
+        // heap() returns the SharedHeap that ServerHeap wraps, which has contains().
         if (!gOwnerHeap->heap().contains(text))
         {
             return -1;
@@ -92,7 +116,7 @@ namespace
     }
 
     // What the proxy calls on the owner, as noexcept pointers: a failed call returns null or 0 and leaves the failure
-    // in the last error, so that no exception leaves foo(), which is noexcept.
+    // in the last error, so that no exception leaves measure_texts(), which is noexcept.
     using OwnerAllocateText = char* (*)(HeapProxyStackString text) noexcept;
     using OwnerFreeText = int (*)(char* text) noexcept;
     using OwnerStop = int (*)() noexcept;
@@ -101,14 +125,14 @@ namespace
     struct Proxy final
     {
         explicit Proxy(const Names& names)
-            : owner{rpc::connect(names.owner.c_str())}, // waits for the owner, which creates its heap first
-              heap{names.heap.c_str()}, allocateText{owner.get<OwnerAllocateText>("allocate_text")},
+            : heap{openHeap(names.heap.c_str())}, owner{rpc::connect(names.owner.c_str())},
+              allocateText{owner.get<OwnerAllocateText>("allocate_text")},
               freeText{owner.get<OwnerFreeText>("free_text")}, stopOwner{owner.get<OwnerStop>("stop")}
         {
         }
 
-        rpc::Client owner;
         mpcabi::heap::ClientHeap heap;
+        rpc::Client owner;
         OwnerAllocateText allocateText;
         OwnerFreeText freeText;
         OwnerStop stopOwner;
@@ -116,9 +140,10 @@ namespace
 
     Proxy* gProxy = nullptr;
 
-    int foo(const HeapProxyStackString stackText, const char* const sharedText,
-            const HeapProxyPrintLine printLine) noexcept
+    int measure_texts(const HeapProxyStackString stackText, const char* const sharedText,
+                      const HeapProxyPrintLine printLine) noexcept
     {
+        // heap() returns the SharedHeap that ClientHeap wraps.
         const std::size_t sharedSize = textLength(gProxy->heap.heap(), sharedText);
         if (sharedSize == SIZE_MAX)
         {
@@ -172,7 +197,7 @@ namespace
         Proxy proxy{names};
         gProxy = &proxy;
         rpc::FunctionCollection functions;
-        functions.bind("foo", &foo);
+        functions.bind("measure_texts", &measure_texts);
         functions.bind("stop", &stop_proxy);
         rpc::ServerOptions options{};
         options.callbackStubs =
@@ -184,12 +209,10 @@ namespace
 
     int runClient(const Names& names)
     {
-        //! [open-heap]
-        // connect() waits for the proxy, which starts its Server once it opened the owner's heap.
+        mpcabi::heap::ClientHeap heap = openHeap(names.heap.c_str());
+        // Waits for the proxy, which starts its Server once it opened the heap and connected to the owner.
         rpc::Client proxy = rpc::connect(names.proxy.c_str());
-        mpcabi::heap::ClientHeap heap{names.heap.c_str()};
-        //! [open-heap]
-        const auto foo = proxy.get<HeapProxyFoo>("foo");
+        const auto measureTexts = proxy.get<HeapProxyMeasureTexts>("measure_texts");
         const auto stop = proxy.get<HeapProxyStop>("stop");
         //! [client-block]
         // A text in the heap, which the proxy reads at the same address.
@@ -208,6 +231,7 @@ namespace
                     "HeapProxyPrintLine",
                     [&heap](rpc::CallbackCall&, const char* const text)
                     {
+                        // heap() returns the SharedHeap that ClientHeap wraps.
                         const std::size_t size = textLength(heap.heap(), text);
                         if (size == SIZE_MAX)
                         {
@@ -216,11 +240,11 @@ namespace
                         std::printf("print_line: %.*s\n", static_cast<int>(size), text);
                         return static_cast<int>(size);
                     });
-            length = foo(HeapProxyStackString{StackText, sizeof StackText - 1U}, sharedText, printLine.get());
+            length = measureTexts(HeapProxyStackString{StackText, sizeof StackText - 1U}, sharedText, printLine.get());
         }
         heap.free(sharedText);
         stop();
-        std::printf("foo returned %d\n", length);
+        std::printf("measure_texts returned %d\n", length);
         return (length >= 0) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 } // namespace

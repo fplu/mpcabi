@@ -146,6 +146,15 @@ namespace
         return 0;
     }
 
+    /// Exit code of crashServer(), which test_multiprocess.cpp expects.
+    constexpr int CrashExitCode = 37;
+
+    /// Ends the server process during the call, as a crash of the library would.
+    extern "C" int crashServer(int /*value*/)
+    {
+        std::_Exit(CrashExitCode);
+    }
+
     extern "C" SharedIntPair allocateServerPair(const int first, const int second)
     {
         if (gPointerExchangeHeap == nullptr)
@@ -228,6 +237,7 @@ namespace
         collection.bind("mutate", &mutate);
         collection.bind("callCallback", &callCallback);
         collection.bind("nestedServer", &nestedServer);
+        collection.bind("crashServer", &crashServer);
         collection.bind("shutdownServer", &shutdownServer);
         rpc::ServerOptions options{};
         options.callbackStubs = rpc::CallbackStubs{rpc::CallbackStubSet<Callback, StubsPerType>{"Callback"}};

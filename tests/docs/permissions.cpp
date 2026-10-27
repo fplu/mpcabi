@@ -46,7 +46,7 @@ namespace
         rpc::ConnectOptions connectOptions{};
         //! [sddl]
         // Read, write and execute for every account that logged on, the creator's included. The client's descriptor
-        // covers the objects that it creates and the server opens.
+        // covers the mutexes that it creates to show that it lives, which the server opens.
         serverOptions.access.windowsSecurityDescriptor = "D:P(A;;GRGWGX;;;AU)";
         connectOptions.access.windowsSecurityDescriptor = "D:P(A;;GRGWGX;;;AU)";
         //! [sddl]
@@ -110,8 +110,10 @@ TEST(DocPermissions, HeapObjectsTakeTheOwnersAccess)
     // The owner applies all of it; an opener passes options with the same namespace.
     mpcabi::heap::HeapOptions heapOptions{};
     heapOptions.access = serverOptions.access;
+    // reservedBytes 256 KiB, segmentBytes 64 KiB, maxSegments 4.
     const mpcabi::heap::ServerHeap heap{heapName.c_str(), 262144U, 65536U, 4U, heapOptions};
     //! [heap]
+    // heap() returns the SharedHeap that ServerHeap wraps, which has valid().
     EXPECT_TRUE(heap.heap().valid());
 #if !defined(_WIN32)
     EXPECT_EQ(modeOf(heapName + ".heap.control"), 0660U);

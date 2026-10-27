@@ -194,7 +194,7 @@ namespace
             config.heapName = server.heap();
             config.onRange = onRange;
             config.predicate = predicate;
-            // connect() waits for the server.
+            // initialize() waits for the server.
             vector_math::initialize(config);
         }
 

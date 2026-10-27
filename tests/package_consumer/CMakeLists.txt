@@ -1,6 +1,6 @@
 # Uses mpcabi the way another project does; ctest runs the result. MPCABI_CONSUMER_MODE selects how:
 #   installed   find_package(mpcabi <MPCABI_EXPECTED_VERSION> CONFIG REQUIRED COMPONENTS rpc heap)
-#   pkg-config  pkg_check_modules on mpcabi=<MPCABI_EXPECTED_VERSION>
+#   pkg-config  pkg_check_modules on mpcabi>=0.1, then a check that its version is <MPCABI_EXPECTED_VERSION>
 #   c-only      a project with C alone enabled, linking the installed package
 #   subproject  FetchContent of this source tree under a parent that defines format, check-format and coverage and
 #               exports a static library linking mpcabi::heap
@@ -41,19 +41,20 @@ if(MPCABI_CONSUMER_MODE STREQUAL "installed")
 elseif(MPCABI_CONSUMER_MODE STREQUAL "pkg-config")
     #! [pkg-config]
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(mpcabi REQUIRED IMPORTED_TARGET "mpcabi=${MPCABI_EXPECTED_VERSION}")
+    pkg_check_modules(mpcabi REQUIRED IMPORTED_TARGET mpcabi>=0.1)
     #! [pkg-config]
+    if(NOT mpcabi_VERSION STREQUAL MPCABI_EXPECTED_VERSION)
+        message(FATAL_ERROR "mpcabi.pc gives version ${mpcabi_VERSION}, not ${MPCABI_EXPECTED_VERSION}")
+    endif()
     set(libraries PkgConfig::mpcabi)
 elseif(MPCABI_CONSUMER_MODE STREQUAL "subproject")
     add_custom_target(format)
     add_custom_target(check-format)
     add_custom_target(coverage)
-    #! [subproject]
     set(MPCABI_INSTALL ON)
     include(FetchContent)
     FetchContent_Declare(mpcabi SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../..")
     FetchContent_MakeAvailable(mpcabi)
-    #! [subproject]
     set(libraries mpcabi::rpc mpcabi::heap)
 else()
     message(FATAL_ERROR "MPCABI_CONSUMER_MODE is '${MPCABI_CONSUMER_MODE}'")

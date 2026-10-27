@@ -1,4 +1,4 @@
-# How to corrupt a shared heap or break a connection
+# What damages a shared heap or a connection
 
 Connections and shared heaps live in named shared memory and kernel objects. A process that can open them for writing
 can change them without calling mpcabi, and the operating system can remove them. The
@@ -107,7 +107,7 @@ the userfaultfd backend, the child's heap windows lose their registration, so a 
 reads as zeros in the child, and what the child writes there reaches no other process.
 
 **Detection.** A call in the child fails with `TransportError` (`Closed`)
-([sharp bit 17](sharp-bits.md#17-fork-without-exec-while-connected-is-not-supported)).
+([sharp bit 13](sharp-bits.md#13-fork-without-exec-while-connected-is-not-supported)).
 
 **Prevention.** Fork before you connect or open a heap, or call `exec` in the child at once
 ([`posix_spawn(3)`](https://man7.org/linux/man-pages/man3/posix_spawn.3.html) does both).
@@ -129,7 +129,7 @@ it expects heap blocks, and the writes of its peers no longer reach it.
 ([troubleshooting](troubleshooting.md#heap-window-in-use)). A replaced range reports nothing: data written by peers is
 missing in that process.
 
-**Prevention.** Open heaps before you connect ([sharp bit 15](sharp-bits.md#15-open-a-heap-before-you-connect)). In
+**Prevention.** Open heaps before you connect ([shared heap](guides/shared-heap.md#open-it-in-the-peer)). In
 your own code use `MAP_FIXED_NOREPLACE`, which fails instead of replacing, rather than `MAP_FIXED`.
 
 ## Mixing builds

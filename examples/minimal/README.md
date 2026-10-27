@@ -15,7 +15,7 @@ take the endpoint as their argument, `mpcabi.minimal` by default.
 
 ## Build and run
 
-Build mpcabi into `build/start` as [getting started](../../docs/getting-started.md#build-mpcabi) does. From the root of
+Build mpcabi into `build/start` as [getting started](../../docs/getting-started.md#set-up) does. From the root of
 the sources, start the server in one terminal:
 
 <!-- run: ci -->
@@ -39,5 +39,5 @@ It prints:
 
 ## Read next
 
-[Getting started](../../docs/getting-started.md#read-the-code) explains this code, and the [tutorial](../tutorial)
+[Getting started](../../docs/getting-started.md#call-a-function-in-another-process) explains this code, and the [tutorial](../tutorial)
 adds buffers and a callback.

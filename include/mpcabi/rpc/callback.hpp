@@ -37,9 +37,68 @@ namespace mpcabi::rpc
 {
     MPCABI_BEGIN_NAMESPACE
 
-    /// What a call through a noexcept function pointer of type `T` (Client::get) returns when it fails, after the
-    /// failure was recorded as the thread's last error; so does a server's callback pointer of type `T`
-    /// (CallbackStubSet) when the call of the client's handler fails. Specialize it in namespace mpcabi::rpc with a
+    /// The value that a failed call gives the error type `E` of a C API, unless the call has a stand-in
+    /// (Client::get): a call through a noexcept function pointer, or a server's callback stub, writes it through every
+    /// non-null `E*` parameter and returns it when its result type is `E`. Specialize it in namespace mpcabi::rpc with
+    /// a `static E onFailure(LastErrorCode code) noexcept`, for an enum, a class or a pointer to one. For the result,
+    /// a CallbackPolicy specialization of the pointer type takes precedence.
+    /// \snippet errors.cpp failure-value
+    template <typename E>
+    struct FailureValue
+    {
+    };
+
+    MPCABI_END_NAMESPACE
+} // namespace mpcabi::rpc
+
+namespace mpcabi::rpc::detail
+{
+    MPCABI_BEGIN_NAMESPACE
+
+    template <typename E, typename = void>
+    struct DeclaresFailureValue : std::false_type
+    {
+    };
+
+    template <typename E>
+    struct DeclaresFailureValue<E, std::void_t<decltype(FailureValue<E>::onFailure(LastErrorCode::None))>>
+        : std::true_type
+    {
+    };
+
+    template <typename E>
+    inline constexpr bool IsDistinctType = std::is_enum_v<E> || std::is_class_v<E> || std::is_union_v<E>;
+
+    /// Whether FailureValue<E> declares onFailure().
+    template <typename E>
+    constexpr bool hasFailureValue() noexcept
+    {
+        if constexpr (DeclaresFailureValue<E>::value)
+        {
+            static_assert(IsDistinctType<E> ||
+                              (std::is_pointer_v<E> && IsDistinctType<std::remove_cv_t<std::remove_pointer_t<E>>>),
+                          "FailureValue<E> needs an enum, a class or a pointer to one; give an int or long status a "
+                          "stand-in instead");
+            static_assert(noexcept(FailureValue<E>::onFailure(LastErrorCode::None)),
+                          "FailureValue::onFailure must be noexcept");
+            return true;
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    MPCABI_END_NAMESPACE
+} // namespace mpcabi::rpc::detail
+
+namespace mpcabi::rpc
+{
+    MPCABI_BEGIN_NAMESPACE
+
+    /// What a call through a noexcept function pointer of type `T` (Client::get) returns when it fails without a
+    /// stand-in, after the failure was recorded as the thread's last error; so does a server's callback pointer of type
+    /// `T` (CallbackStubSet) when the call of the client's handler fails. Specialize it in namespace mpcabi::rpc with a
     /// `static R onFailure(LastErrorCode code, const char* message) noexcept`.
     /// \snippet test_rpc_snippets.cpp policy
     template <typename T>
@@ -47,11 +106,20 @@ namespace mpcabi::rpc
     {
         /// \param code the failure, which lastErrorCode() also returns
         /// \param message its text, as lastErrorMessage() returns it
-        /// \return a value-initialized R, the result type of `T`
+        /// \return FailureValue<R>::onFailure(code) when the result type R of `T` has a FailureValue, else a
+        /// value-initialized R
         static typename detail::FunctionTraits<T>::Result onFailure([[maybe_unused]] const LastErrorCode code,
                                                                     [[maybe_unused]] const char* const message) noexcept
         {
-            return typename detail::FunctionTraits<T>::Result();
+            using Result = typename detail::FunctionTraits<T>::Result;
+            if constexpr (detail::hasFailureValue<Result>())
+            {
+                return FailureValue<Result>::onFailure(code);
+            }
+            else
+            {
+                return Result();
+            }
         }
     };
 
@@ -64,13 +132,45 @@ namespace mpcabi::rpc::detail
 {
     MPCABI_BEGIN_NAMESPACE
 
-    /// The result of a failed call through a noexcept `T`, whose failure was recorded as the last error with
-    /// `code`.
-    template <typename T>
-    typename FunctionTraits<T>::Result failureResult(const LastErrorCode code) noexcept
+    /// Writes FailureValue<E> through `parameter` when it is a non-null E* and E has one.
+    template <typename TParameter>
+    void writeFailureValue([[maybe_unused]] const LastErrorCode code, [[maybe_unused]] TParameter& parameter) noexcept
+    {
+        if constexpr (std::is_pointer_v<TParameter>)
+        {
+            using Pointee = std::remove_pointer_t<TParameter>;
+            if constexpr (hasFailureValue<Pointee>())
+            {
+                if (parameter != nullptr)
+                {
+                    *parameter = FailureValue<Pointee>::onFailure(code);
+                }
+            }
+        }
+    }
+
+    /// The result of a failed call through a noexcept `T` without a stand-in, whose failure was recorded as the last
+    /// error with `code`: writes the FailureValue of the out-parameters among `parameters`, then gives the
+    /// CallbackPolicy value.
+    template <typename T, typename... TParameters>
+    typename FunctionTraits<T>::Result failureResult(const LastErrorCode code, TParameters&... parameters) noexcept
     {
         static_assert(noexcept(CallbackPolicy<T>::onFailure(code, "")), "CallbackPolicy::onFailure must be noexcept");
+        (writeFailureValue(code, parameters), ...);
         return CallbackPolicy<T>::onFailure(code, mpcabi::lastErrorMessage());
+    }
+
+    /// The result of a failed call through a noexcept `T`, whose failure was recorded as the last error with `code`:
+    /// what `standIn` returns for `parameters`, which it gets by move, else failureResult().
+    template <typename T, typename... TParameters>
+    typename FunctionTraits<T>::Result standInResult(const T standIn, const LastErrorCode code,
+                                                     TParameters&... parameters) noexcept
+    {
+        if (standIn != nullptr)
+        {
+            return standIn(std::move(parameters)...);
+        }
+        return failureResult<T>(code, parameters...);
     }
 
     template <typename THeap, typename = void>
@@ -342,9 +442,10 @@ namespace mpcabi::rpc
     /// `TCount` server-side stubs of the callback type `T`, under the wire name that clients register `T` with. A
     /// client's registration binds a free stub to its handler; the server's functions receive the stub for the
     /// callback, and a call of the stub runs the handler, nested in a call of that client or later from any thread.
-    /// A failed call records the failure as the last error and returns CallbackPolicy<T>::onFailure(): Remote when
-    /// the handler threw, Closed once its registration ended. Arguments travel as calls send them, pointers as they
-    /// are; only the strings of the parameters that a CopyCString names travel with a copy.
+    /// A failed call records the failure as the last error, writes the FailureValue of its out-parameters and returns
+    /// CallbackPolicy<T>::onFailure(): Remote when the handler threw, Closed once its registration ended. Arguments
+    /// travel as calls send them, pointers as they are; only the strings of the parameters that a CopyCString names
+    /// travel with a copy.
     /// \par Lifetime
     /// The first Server that binds `T` fixes its wire name and CopyCString list for the life of the process, and the
     /// capacity of `T` is the largest `TCount` bound since: the registrations of `T` at once across all connections
@@ -600,7 +701,7 @@ namespace mpcabi::rpc::detail
             }
             catch (...)
             {
-                return failureResult<Function>(recordFailure());
+                return failureResult<Function>(recordFailure(), parameters...);
             }
         }
     };
@@ -617,7 +718,7 @@ namespace mpcabi::rpc::detail
             }
             catch (...)
             {
-                return failureResult<Function>(recordFailure());
+                return failureResult<Function>(recordFailure(), parameters...);
             }
         }
     };

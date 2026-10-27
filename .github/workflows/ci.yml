@@ -90,6 +90,12 @@ jobs:
           ./build/start/bin/mpcabi_heap_proxy_peer client
           ./build/start/bin/mpcabi_c_facade_server mpcabi.c_facade &
           ./build/start/bin/mpcabi_c_facade_client mpcabi.c_facade
+          wait $!
+          ./build/start/bin/mpcabi_c_facade_server mpcabi.c_facade &
+          ./build/start/bin/mpcabi_c_facade_loader "$PWD/build/start/examples/c_facade/libmpcabi_c_facade.so" mpcabi.c_facade
+          wait $!
+          ./build/start/bin/mpcabi_c_facade_server mpcabi.c_facade &
+          python3 examples/c_facade/facade.py build/start/examples/c_facade/libmpcabi_c_facade.so mpcabi.c_facade
       - name: Upload the API reference
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

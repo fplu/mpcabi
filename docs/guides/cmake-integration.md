@@ -4,34 +4,30 @@ Your project needs CMake 3.25 or later.
 
 ## Use `find_package`
 
-Install mpcabi with `cmake --install`, add the prefix to `CMAKE_PREFIX_PATH`, and find the package as
-[examples/minimal](../../examples/minimal/CMakeLists.txt) does:
+Install mpcabi with `cmake --install`, add the prefix to `CMAKE_PREFIX_PATH`, and find the package
+([tests/config/consumer](../../tests/config/consumer/CMakeLists.txt)):
 
-<!-- snippet: examples/minimal/CMakeLists.txt#find-package -->
+<!-- snippet: tests/config/consumer/CMakeLists.txt#find-package -->
 ```cmake
-if(NOT TARGET mpcabi::rpc) # mpcabi's own build defines it
-    find_package(mpcabi 0.1 CONFIG REQUIRED)
-endif()
-target_link_libraries(mpcabi_minimal_server PRIVATE mpcabi::rpc)
-target_link_libraries(mpcabi_minimal_client PRIVATE mpcabi::rpc)
+find_package(mpcabi 0.1 CONFIG REQUIRED)
+target_link_libraries(mpcabi_config_consumer PRIVATE mpcabi::rpc)
 ```
 
 Version `0.1` accepts any 0.1.x release ([compatibility](../reference/compatibility.md)). `mpcabi::rpc`, `mpcabi::heap`,
-`mpcabi::os` and `mpcabi::thread`, also the names of the components, each link the whole library
-([targets](../reference/cmake.md#targets)). A project with C alone links `mpcabi::heap` of a shared mpcabi, or on
-Windows of a static one too: on Linux, a static mpcabi needs a C++ link.
+`mpcabi::os` and `mpcabi::thread`, also the names of the components, name the four
+[layers](../concepts/architecture.md#layers) of mpcabi: link the one that your code uses. Each links the whole library
+([targets](../reference/cmake.md#targets)), which keeps the state that a process needs once. A project in C alone links
+`mpcabi::heap`. On Linux, mpcabi must then be shared, since a static mpcabi needs the C++ standard library at link time;
+on Windows, it may be static or shared.
 
 ## Use `add_subdirectory`
 
-Add the sources with `add_subdirectory()`, or with FetchContent and `SOURCE_DIR`, as the package consumer test does
-([tests/package_consumer](../../tests/package_consumer/CMakeLists.txt)):
+Put the sources in your tree, such as in `third_party/mpcabi`, and add them:
 
-<!-- snippet: tests/package_consumer/CMakeLists.txt#subproject -->
+<!-- illustrative -->
 ```cmake
-set(MPCABI_INSTALL ON)
-include(FetchContent)
-FetchContent_Declare(mpcabi SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../..")
-FetchContent_MakeAvailable(mpcabi)
+add_subdirectory(third_party/mpcabi)
+target_link_libraries(app PRIVATE mpcabi::rpc)
 ```
 
 Below another project, mpcabi by default builds no tests or examples, defines no install rules or development targets,
@@ -57,7 +53,8 @@ values to every module and peer ([limits](../reference/limits.md)).
 
 ## Choose the fault backend
 
-On Linux, mpcabi builds the userfaultfd backend, or the signal backend with `-DMPCABI_LINUX_FAULT_BACKEND=signal`
+On Linux, mpcabi builds the userfaultfd backend, or the signal backend with `-DMPCABI_LINUX_FAULT_BACKEND=signal`.
+Keep userfaultfd unless a seccomp filter, such as a container's, refuses it
 ([fault mapping](../concepts/fault-mapping.md#the-backends-and-choosing-one)). The package's
 `mpcabi_LINUX_FAULT_BACKEND` names it, and targets that link mpcabi get `MPCABI_LINUX_FAULT_BACKEND_USERFAULTFD` or
 `MPCABI_LINUX_FAULT_BACKEND_SIGNAL` defined to 1.
@@ -82,7 +79,7 @@ On Linux, the install holds `mpcabi.pc` in the `pkgconfig` directory beside the 
 <!-- snippet: tests/package_consumer/CMakeLists.txt#pkg-config -->
 ```cmake
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(mpcabi REQUIRED IMPORTED_TARGET "mpcabi=${MPCABI_EXPECTED_VERSION}")
+pkg_check_modules(mpcabi REQUIRED IMPORTED_TARGET mpcabi>=0.1)
 ```
 
 then link `PkgConfig::mpcabi`. A link line written by hand takes `pkg-config --cflags --libs mpcabi`. With a Debug and a

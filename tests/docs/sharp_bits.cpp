@@ -78,11 +78,6 @@ namespace
         return left + right;
     }
 
-    int subtract(const int left, const int right)
-    {
-        return left - right;
-    }
-
     // 1. Pointers and C strings are not copied.
     namespace cstring
     {
@@ -121,7 +116,7 @@ namespace
         }
 
         //! [pointer-server]
-        // The string lies in the heap, at the same address in every process that maps the heap.
+        // The string lies in gHeap, the server's ServerHeap, at the same address in every process that maps the heap.
         char* name()
         {
             char* const text = static_cast<char*>(gHeap->malloc(sizeof "server"));
@@ -283,40 +278,7 @@ namespace
     using Half = std::uint32_t (*)(std::uint32_t);
     //! [shape-header]
 
-    // 9. One client's calls run on several server threads at once.
-    namespace server_threads
-    {
-        namespace trap
-        {
-            //! [threads-trap]
-            // Two client threads that call add_one() at once race on gTotal.
-            int gTotal = 0;
-
-            int add_one()
-            {
-                return ++gTotal;
-            }
-            //! [threads-trap]
-        } // namespace trap
-
-        //! [threads-fix]
-        std::atomic<int> gTotal{0};
-
-        int add_one()
-        {
-            return ++gTotal;
-        }
-
-        // Counts the calls of one client thread, which has a server thread of its own.
-        int calls_of_this_thread()
-        {
-            thread_local int calls = 0;
-            return ++calls;
-        }
-        //! [threads-fix]
-    } // namespace server_threads
-
-    // 10. Callbacks run on other threads.
+    // 8. Callbacks run on other threads.
     namespace callback_threads
     {
         using Tick = void (*)(int);
@@ -351,7 +313,7 @@ namespace
         }
     } // namespace callback_threads
 
-    // 11. Kept pointers can reach another connection.
+    // 9. Kept pointers can reach another connection.
     namespace reuse
     {
         using Event = void (*)(long);
@@ -395,69 +357,43 @@ namespace
         //! [reuse-fix]
     } // namespace reuse
 
-    // 12. Nested calls through two clients of one server can deadlock.
+    // 10. A handler that calls the server through another Client can deadlock.
     namespace reentry
     {
         using Notify = void (*)(short);
 
         // Never called: it deadlocks.
-        [[maybe_unused]] void trap(rpc::Client& client, const char* const endpoint)
+        [[maybe_unused]] void trap(rpc::Client& client, rpc::Client& other)
         {
             //! [reentry-trap]
-            // The handler calls lookup() through a second Client, so on another server thread, which waits for the
-            // lock that update() holds while update() waits for the handler.
-            rpc::Client second = rpc::connect(endpoint);
-            const auto lookup = second.get<int (*)()>("lookup");
+            // other is a second Client of the same server, which another part of the program opened.
+            const auto lookup = other.get<int (*)()>("lookup");
             const rpc::CallbackGuard<Notify> notify = client.registerCallbackWithGuard<Notify>(
                 "Notify", [lookup](rpc::CallbackCall&, short) { static_cast<void>(lookup()); });
-            client.get<void (*)(Notify)>("update")(notify.get());
+            client.get<void (*)(Notify)>("update")(notify.get()); // never returns
             //! [reentry-trap]
         }
 
         //! [reentry-server]
-        // The server runs its functions one at a time.
-        std::recursive_mutex gLock;
+        // The server wraps a library that is not thread-safe: each function holds gLibrary while it calls the library.
+        // The library lets its callback call it again, so the lock is recursive.
+        std::recursive_mutex gLibrary;
 
         int lookup()
         {
-            const std::lock_guard<std::recursive_mutex> lock{gLock};
-            return 42;
+            const std::lock_guard<std::recursive_mutex> lock{gLibrary};
+            return 42; // stands for a library call
         }
 
-        // Calls the client back while it holds gLock.
         void update(const Notify notify)
         {
-            const std::lock_guard<std::recursive_mutex> lock{gLock};
-            notify(1);
+            const std::lock_guard<std::recursive_mutex> lock{gLibrary};
+            notify(1); // stands for a library call that calls notify before it returns
         }
         //! [reentry-server]
     } // namespace reentry
 
-    // 15. Open a heap before you connect.
-    namespace heap_order
-    {
-        // Never called: the open may find the heap's range taken.
-        [[maybe_unused]] void trap(const char* const heapName, const char* const endpoint)
-        {
-            //! [heap-order-trap]
-            rpc::Client client = rpc::connect(endpoint);
-            const mpcabi::heap::ClientHeap heap{heapName}; // can throw HeapError (OsError)
-            //! [heap-order-trap]
-        }
-
-        // Never called: it needs the owner in another process.
-        [[maybe_unused]] rpc::Client fix(const char* const heapName, const char* const endpoint)
-        {
-            //! [heap-order-fix]
-            // The heap's range is reserved before connect() maps anything.
-            const mpcabi::heap::ClientHeap heap{heapName};
-            rpc::Client client = rpc::connect(endpoint);
-            //! [heap-order-fix]
-            return client;
-        }
-    } // namespace heap_order
-
-    // 16. Closing waits for the handlers that run.
+    // 12. Closing waits for the handlers that run.
     namespace handler_lock
     {
         using Progress = void (*)(unsigned);
@@ -480,7 +416,7 @@ namespace
         }
     } // namespace handler_lock
 
-    // 18. Heap malloc returns null.
+    // 14. Heap malloc returns null.
     namespace heap_null
     {
         // Never called: memcpy writes through a null pointer once malloc fails.
@@ -526,6 +462,7 @@ TEST(DocSharpBits, HeapPointerReachesTheClient)
     rpc::Client client = rpc::connect(endpoint.c_str());
     char* const name = client.get<char* (*)()>("name")();
     // A peer checks the pointer in the same way, against its ClientHeap of the same heap.
+    // heap() returns the SharedHeap that ServerHeap wraps, which has contains().
     const bool inHeap = heap.heap().contains(name);
     const bool equal = inHeap && (std::strcmp(name, "server") == 0);
     heap.free(name);
@@ -585,6 +522,30 @@ TEST(DocSharpBits, CloseEndsACallInProgress)
     mpcabi::clearLastError();
 }
 
+TEST(DocSharpBits, TimeoutEndsACallAndClosesTheClient)
+{
+    mpcabi::test::Gate gate;
+    waiting::gGate = &gate;
+    const std::string endpoint = uniqueName("dsb_timeout");
+    rpc::FunctionCollection functions;
+    functions.bind("job", &waiting::job);
+    const rpc::Server server{endpoint.c_str(), functions};
+    const mpcabi::test::OpenOnExit openGate{gate};
+    rpc::Client client = rpc::connect(endpoint.c_str());
+    //! [wait-timeout]
+    // A call of job() that waits longer than 500 ms fails with TransportError (Timeout) and closes the Client.
+    const auto job = client.get<void (*)()>("job", std::chrono::milliseconds{500});
+    //! [wait-timeout]
+    const Failure failure = failureOf([job] { job(); });
+    EXPECT_TRUE(failure.thrown);
+    EXPECT_TRUE(failure.code == mpcabi::LastErrorCode::Timeout);
+    EXPECT_TRUE(failure.text ==
+                "the call of job got no reply within its timeout of 500 ms; its outcome is unknown and the Client is "
+                "closed");
+    EXPECT_FALSE(client.isOpen());
+    mpcabi::clearLastError();
+}
+
 TEST(DocSharpBits, CallThatFailedDuringItsRunMayHaveRun)
 {
     mpcabi::test::Gate gate;
@@ -610,9 +571,12 @@ TEST(DocSharpBits, CallThatFailedDuringItsRunMayHaveRun)
         failure = failureOf([job] { job(); });
     }
     rpc::Client client = rpc::connect(endpoint.c_str());
+    //! [unknown-client]
+    // A repeat of request 7, as after a TransportError, returns the balance without adding 100 again.
     const auto deposit = client.get<long long (*)(std::uint64_t, long long)>("deposit");
     const long long first = deposit(7U, 100);
     const long long repeated = deposit(7U, 100);
+    //! [unknown-client]
     client.close();
     server.requestStop();
     server.run();
@@ -675,57 +639,6 @@ TEST(DocSharpBits, SignatureFingerprintIgnoresSignedness)
     const std::int32_t result = signedHalf(-2); // 2147483647: the server read 4294967294
     //! [shape-trap]
     EXPECT_EQ(result, 2147483647);
-}
-
-TEST(DocSharpBits, BindAfterTheServerStartedIsNotServed)
-{
-    const std::string name = uniqueName("dsb_bind");
-    const char* const endpoint = name.c_str();
-    //! [bind-trap]
-    rpc::FunctionCollection functions;
-    functions.bind("add", &add);
-    const rpc::Server server{endpoint, functions};
-    functions.bind("subtract", &subtract); // the Server serves its copy, without subtract
-    //! [bind-trap]
-    rpc::Client client = rpc::connect(endpoint);
-    const auto remoteSubtract = client.get<int (*)(int, int)>("subtract");
-    const Failure failure = failureOf([remoteSubtract] { static_cast<void>(remoteSubtract(5, 3)); });
-    EXPECT_TRUE(failure.code == mpcabi::LastErrorCode::InvalidName);
-    EXPECT_TRUE(failure.text == "the peer refused the call of subtract: no function of this name is bound");
-    EXPECT_EQ(client.get<int (*)(int, int)>("add")(2, 3), 5);
-    mpcabi::clearLastError();
-}
-
-TEST(DocSharpBits, EachClientThreadHasAServerThreadOfItsOwn)
-{
-    const std::string endpoint = uniqueName("dsb_threads");
-    rpc::FunctionCollection functions;
-    functions.bind("add_one", &server_threads::add_one);
-    functions.bind("calls_of_this_thread", &server_threads::calls_of_this_thread);
-    // Bound so that it compiles as a server function; no test calls it.
-    functions.bind("add_one_unsynchronized", &server_threads::trap::add_one);
-    const rpc::Server server{endpoint.c_str(), functions};
-    rpc::Client client = rpc::connect(endpoint.c_str());
-    const auto addOne = client.get<int (*)()>("add_one");
-    const auto callsOfThisThread = client.get<int (*)()>("calls_of_this_thread");
-    std::vector<int> counts(4U, 0);
-    {
-        mpcabi::test::ThreadGroup group;
-        for (std::size_t index = 0U; index < 2U; ++index)
-        {
-            group.spawn(
-                [&counts, addOne, callsOfThisThread, index]
-                {
-                    static_cast<void>(addOne());
-                    counts[index * 2U] = callsOfThisThread();
-                    counts[(index * 2U) + 1U] = callsOfThisThread();
-                });
-        }
-        group.joinAll();
-        mpcabi::test::expectNoWorkerFailure(group);
-    }
-    EXPECT_EQ(server_threads::gTotal.load(), 2);
-    EXPECT_TRUE(counts == (std::vector<int>{1, 2, 1, 2}));
 }
 
 TEST(DocSharpBits, HandlerRunsOnTheWaitingThreadOrOnAThreadOfTheClient)
@@ -818,39 +731,15 @@ TEST(DocSharpBits, HandlerCallsTheServerThroughTheSameClient)
     functions.bind("update", &reentry::update);
     const rpc::Server server{endpoint.c_str(), functions, options};
     rpc::Client client = rpc::connect(endpoint.c_str());
-    int found = 0;
     //! [reentry-fix]
-    // Through the same Client, lookup() runs on the server thread that waits in update() and holds the lock.
+    int found = 0;
+    // The handler calls through client, which registered it.
     const auto lookup = client.get<int (*)()>("lookup");
     const rpc::CallbackGuard<Notify> notify = client.registerCallbackWithGuard<Notify>(
         "Notify", [lookup, &found](rpc::CallbackCall&, short) { found = lookup(); });
     client.get<void (*)(Notify)>("update")(notify.get());
     //! [reentry-fix]
     EXPECT_EQ(found, 42);
-}
-
-TEST(DocSharpBits, NoexceptPointerReturnsAValueAndSetsTheLastError)
-{
-    const std::string endpoint = uniqueName("dsb_noexcept");
-    const rpc::Server server{endpoint.c_str(), rpc::FunctionCollection{}};
-    rpc::Client client = rpc::connect(endpoint.c_str());
-    //! [noexcept-trap]
-    // The server binds no value_at: the call fails and returns 0, as a call that succeeds may.
-    const auto valueAt = client.get<int (*)(int) noexcept>("value_at");
-    const int value = valueAt(5);
-    //! [noexcept-trap]
-    EXPECT_EQ(value, 0);
-    //! [noexcept-fix]
-    mpcabi::clearLastError(); // a call that succeeds leaves the last error as it was
-    const int checked = valueAt(5);
-    if (mpcabi::lastErrorCode() != mpcabi::LastErrorCode::None)
-    {
-        std::fprintf(stderr, "value_at failed: %s\n", mpcabi::lastErrorMessage());
-    }
-    //! [noexcept-fix]
-    EXPECT_EQ(checked, 0);
-    EXPECT_TRUE(mpcabi::lastErrorCode() == mpcabi::LastErrorCode::InvalidName);
-    mpcabi::clearLastError();
 }
 
 TEST(DocSharpBits, LinkLimitHoldsUntilAThreadReleasesItsLink)
@@ -899,28 +788,6 @@ TEST(DocSharpBits, LinkLimitHoldsUntilAThreadReleasesItsLink)
     EXPECT_TRUE(refused.text == "link limit reached: maxLinksPerConnection = 1 (ServerOptions::maxLinksPerConnection)");
     EXPECT_TRUE(admitted);
     mpcabi::clearLastError();
-}
-
-TEST(DocSharpBits, HeapWindowInUseFailsTheOpen)
-{
-    if (mpcabi::test::skipWithoutFaultBackend("DocSharpBits.HeapWindowInUseFailsTheOpen"))
-    {
-        return;
-    }
-    const std::string heapName = uniqueName("dsb_window");
-    // The owner's window takes the heap's range in this process, as a connection's mapping can in a peer.
-    const mpcabi::heap::ServerHeap owner{heapName.c_str(), 262144U, 65536U, 4U};
-    Failure failure{};
-    try
-    {
-        const mpcabi::heap::ClientHeap heap{heapName.c_str()};
-    }
-    catch (const mpcabi::heap::HeapError& error)
-    {
-        failure = Failure{true, error.code(), error.what()};
-    }
-    EXPECT_TRUE(failure.code == mpcabi::LastErrorCode::OsError);
-    EXPECT_TRUE(failure.text.rfind("shared heap window at ", 0U) == 0U);
 }
 
 TEST(DocSharpBits, CloseWaitsForARunningHandler)
@@ -1012,6 +879,7 @@ TEST(DocSharpBits, MallocReturnsNullAndSaysWhy)
     }
     const std::string heapName = uniqueName("dsb_malloc");
     mpcabi::heap::ServerHeap heap{heapName.c_str(), 262144U, 65536U, 4U};
+    // heap() returns the SharedHeap that ServerHeap wraps, which has maxAllocationBytes().
     const std::size_t size = heap.heap().maxAllocationBytes() + 1U;
     //! [malloc-fix]
     // One allocation fits in one segment; past that, or once the heap is full, malloc returns null.

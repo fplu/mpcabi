@@ -1,5 +1,5 @@
-# The tutorial of docs/getting-started.md: the minimal pair plus a copied array, a buffer filled by the server and a
-# callback. Configured on its own, it finds an installed mpcabi.
+# The tutorial of docs/getting-started.md: the minimal pair plus a copied array, a buffer filled by the server, an
+# array in a shared heap and a callback. Configured on its own, it finds an installed mpcabi.
 cmake_minimum_required(VERSION 3.25)
 project(mpcabi_tutorial LANGUAGES CXX)
 

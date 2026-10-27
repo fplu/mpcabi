@@ -24,7 +24,7 @@ namespace vector_math::wire
         OutOfRange = 1,      ///< std::out_of_range
         InvalidArgument = 2, ///< std::invalid_argument, also for a file that the caller's connection did not open
         Failed = 3,          ///< another exception
-        CallFailed = 4       ///< the call failed, as lastErrorCode() says (CallbackPolicy below)
+        CallFailed = 4       ///< the call failed, as lastErrorCode() says (FailureValue below)
     };
     //! [status]
 
@@ -76,17 +76,17 @@ namespace vector_math::wire
 
 namespace mpcabi::rpc
 {
-    //! [policy]
+    //! [failure-value]
     // A failed call through a wire function pointer returns CallFailed instead of throwing.
-    template <typename... TParameters>
-    struct CallbackPolicy<vector_math::wire::Status (*)(TParameters...) noexcept>
+    template <>
+    struct FailureValue<vector_math::wire::Status>
     {
-        static vector_math::wire::Status onFailure(LastErrorCode /*code*/, const char* /*message*/) noexcept
+        static vector_math::wire::Status onFailure(LastErrorCode /*code*/) noexcept
         {
             return vector_math::wire::Status::CallFailed;
         }
     };
-    //! [policy]
+    //! [failure-value]
 
     template <>
     struct IpcTypeTraits<vector_math::wire::Text>

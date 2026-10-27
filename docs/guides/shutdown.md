@@ -1,13 +1,57 @@
 # How to stop a server and close a client
 
 The code comes from the [vector_math example](../../examples/vector_math) and
-[examples/common](../../examples/common).
+[examples/common](../../examples/common), whose `StopSignals` stops a server on request, on Ctrl+C and, on POSIX, on
+SIGTERM. It is not part of mpcabi: copy its two files into your project, under the MIT license that they carry.
 
 ## Stop from a server function
 
-Call `Server::requestStop()`, which returns at once ([threading](../concepts/threading.md#close-and-stop)). The
-example's `stop` reaches the `Server` of `main()` through `StopSignals::request()`, which also records a request made
-before `run()` started ([server.cpp](../../examples/vector_math/server.cpp)):
+Call `Server::requestStop()`, which returns at once ([threading](../concepts/threading.md#close-and-stop)). A server
+function reaches the `Server` through a pointer that `main()` sets. A client can call before `main()` sets it, so record
+the request and apply it then. `StopSignals` does both under one mutex
+([stop_signals.cpp](../../examples/common/stop_signals.cpp)):
+
+<!-- snippet: examples/common/stop_signals.cpp#request-and-run -->
+```cpp
+void StopSignals::request() noexcept
+{
+    const std::lock_guard<std::mutex> lock{mutex_};
+    requested_ = true;
+    if (server_ != nullptr)
+    {
+        server_->requestStop();
+    }
+}
+
+void StopSignals::run(mpcabi::rpc::Server& server)
+{
+    // Detaches the server however run() ends, so request() never reaches it afterwards.
+    struct Attachment final
+    {
+        StopSignals& owner;
+
+        ~Attachment()
+        {
+            const std::lock_guard<std::mutex> lock{owner.mutex_};
+            owner.server_ = nullptr;
+        }
+    };
+    {
+        const std::lock_guard<std::mutex> lock{mutex_};
+        server_ = &server;
+        if (requested_)
+        {
+            server.requestStop();
+        }
+    }
+    const Attachment attachment{*this};
+    server.run();
+}
+```
+
+`StopSignals::run()` adds three steps to `Server::run()`: it sets the pointer, applies an earlier request, and clears
+the pointer however `run()` ends. The vector_math server's `stop` calls `request()`
+([server.cpp](../../examples/vector_math/server.cpp)):
 
 <!-- snippet: examples/vector_math/server.cpp#stop -->
 ```cpp
@@ -19,8 +63,9 @@ wire::Status stop()
 }
 ```
 
-Do not call `run()` in a server function: it throws `RpcError` (`RuntimeError`) on the server's own threads. Destroying
-the `Server` there only requests the stop, and its threads end once their calls returned.
+The minimal example records the request with a mutex and two globals instead
+([examples/minimal/server.cpp](../../examples/minimal/server.cpp)). Do not call `run()` in a server function: it throws `RpcError`
+(`RuntimeError`) on the server's own threads.
 
 ## Stop on Ctrl+C or SIGTERM
 
@@ -96,34 +141,14 @@ engine::shutdown();
 ## Close a client
 
 `Client::close()`, which the destructor calls, ends the connection: calls in progress on other threads fail with
-`TransportError` (`Closed`) ([main types](../reference/api.md#main-types)). The remote facade ends its registrations
-and closes its `Client` in `shutdown()` ([vector_math_remote.cpp](../../examples/vector_math/vector_math_remote.cpp)):
-
-<!-- snippet: examples/vector_math/vector_math_remote.cpp#initialize -->
-```cpp
-void initialize(const ClientConfig& config)
-{
-    if ((config.endpoint == nullptr) || (config.heapName == nullptr))
-    {
-        throw std::invalid_argument{"remote vector config is incomplete"};
-    }
-    shutdown();
-    gRemote = new Remote{config};
-}
-
-void shutdown() noexcept
-{
-    // The guards wait for their handlers' calls on other threads, then the Client waits for its threads.
-    delete gRemote;
-    gRemote = nullptr;
-}
-```
+`TransportError` (`Closed`) ([main types](../reference/api.md#main-types)). The remote facade of vector_math ends its
+registrations and closes its `Client` in `shutdown()` ([remote facade](wrap-a-c-api.md#write-the-remote-facade)).
 
 ## Prepare a module for unloading
 
 Close the module's clients and destroy its servers before it unloads, outside `DllMain` and static destructors: both
 wait for library threads
-([sharp bit 16](../sharp-bits.md#16-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)).
+([sharp bit 12](../sharp-bits.md#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)).
 The function pointers that its `get()` calls returned and its callback handlers are code of the module, so nothing may
 call them once it is gone. The loader of the [C facade example](../../examples/c_facade) closes its handle, which waits
 for the connection's threads, before it unloads the library ([loader.c](../../examples/c_facade/loader.c)).

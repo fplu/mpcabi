@@ -15,6 +15,10 @@ says, never in an issue.
 
 ## Build and test
 
+For a first change, one workflow preset configures, builds and tests in `build/<preset>`:
+`cmake --workflow --preset gcc-debug-userfaultfd` on Linux, and `cmake --workflow --preset msvc-debug-static` on
+Windows, in a shell with the x64 tools of Visual Studio ([getting started](docs/getting-started.md#set-up)).
+
 CI runs its legs, most of them [workflow presets](docs/reference/cmake.md#presets), through scripts that run locally too:
 
 <!-- run: ci -->

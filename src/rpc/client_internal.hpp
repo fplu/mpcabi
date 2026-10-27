@@ -7,6 +7,7 @@
 
 #include "callback_internal.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -23,7 +24,6 @@
 #include <mpcabi/thread/local_mutex.hpp>
 #include <set>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace mpcabi::rpc::detail
@@ -45,12 +45,17 @@ namespace mpcabi::rpc::detail
     class TrampolinePool final
     {
       public:
-        /// The slot bound to (`serial`, `name`), else the oldest free one, bound to them. Throws RpcError Exhausted
-        /// naming `name` and MPCABI_MAX_FUNCTION_COUNT when every slot is bound.
-        BoundSlot bind(const std::weak_ptr<ClientCore>& core, std::uint64_t serial, const char* name);
+        /// The slot bound to (`serial`, `name`), else the oldest free one, bound to them with `standIn` and `timeout`.
+        /// Throws RpcError InvalidArgument naming `name` when its slot has another stand-in or timeout, and RpcError
+        /// Exhausted naming `name` and MPCABI_MAX_FUNCTION_COUNT when every slot is bound.
+        BoundSlot bind(const std::weak_ptr<ClientCore>& core, std::uint64_t serial, const char* name,
+                       const FunctionBytes& standIn, std::chrono::milliseconds timeout);
 
-        /// The core and name of slot `index`; a null core when the slot is free or its core is gone.
-        std::pair<std::shared_ptr<ClientCore>, const char*> target(std::size_t index) noexcept;
+        /// The core, name and timeout of slot `index`; a null core when the slot is free or its core is gone.
+        TrampolineTarget target(std::size_t index) noexcept;
+
+        /// The stand-in of the last binding of slot `index`, kept while the slot is free; all bytes 0 for none.
+        FunctionBytes standIn(std::size_t index) noexcept;
 
         /// Frees every slot bound to `serial`, in index order, to the tail of the free list.
         void release(std::uint64_t serial) noexcept;
@@ -67,6 +72,12 @@ namespace mpcabi::rpc::detail
 
             /// Interned by the core, which outlives the binding.
             const char* name;
+
+            /// Kept by release(), so that a call through a closed binding still has it.
+            FunctionBytes standIn;
+
+            /// NoTimeout for none.
+            std::chrono::milliseconds timeout;
 
             /// Next slot of the free list.
             std::uint32_t nextFree;
@@ -137,8 +148,9 @@ namespace mpcabi::rpc::detail
 
         bool resolveCallback(const FunctionBytes& function, FunctionBytes& resolved) const noexcept override;
 
-        /// bindTrampoline() once the name is valid: under the core's mutex, then under the pool's.
-        std::size_t bindTrampoline(TrampolinePool& pool, const char* name);
+        /// bindTrampoline() once the name and the timeout are valid: under the core's mutex, then under the pool's.
+        std::size_t bindTrampoline(TrampolinePool& pool, const char* name, const FunctionBytes& standIn,
+                                   std::chrono::milliseconds timeout);
 
         /// internFunctionName() once the name is valid.
         const char* internName(const char* name);

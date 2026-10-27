@@ -39,7 +39,7 @@ namespace vector_math
     };
 
     //! [lifetime]
-    /// Remote mode connects to the server of config.endpoint, opens its heap config.heapName and registers
+    /// Remote mode opens the server's heap config.heapName, connects to the server of config.endpoint and registers
     /// config.onRange and config.predicate, the only callbacks that visit_ranges_until() and find_first() then take.
     void initialize(const ClientConfig& config);
 

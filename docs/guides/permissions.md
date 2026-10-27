@@ -30,14 +30,15 @@ SDDL string, which mpcabi copies ([defaults](../reference/limits.md#runtime-defa
 <!-- snippet: tests/docs/permissions.cpp#sddl -->
 ```cpp
 // Read, write and execute for every account that logged on, the creator's included. The client's descriptor
-// covers the objects that it creates and the server opens.
+// covers the mutexes that it creates to show that it lives, which the server opens.
 serverOptions.access.windowsSecurityDescriptor = "D:P(A;;GRGWGX;;;AU)";
 connectOptions.access.windowsSecurityDescriptor = "D:P(A;;GRGWGX;;;AU)";
 ```
 
-A process that opens an object asks only for the rights it uses, all within `GR|GW|GX`: grant them to every account
-whose processes open the objects. For a server running as LocalSystem whose clients are interactive users,
-`D:P(A;;GA;;;SY)(A;;GRGWGX;;;IU)` fits.
+With this SDDL, any account that logged on can connect, call every function and break the connection
+([trust model](../../SECURITY.md#trust-model)). A process that opens an object asks only for the rights it uses, all
+within `GR|GW|GX`: grant them to every account whose processes open the objects. For a server running as LocalSystem
+whose clients are interactive users, `D:P(A;;GA;;;SY)(A;;GRGWGX;;;IU)` fits.
 
 ## Set POSIX mode bits
 
@@ -49,7 +50,8 @@ serverOptions.access.posixMode = 0660U;
 
 The mode, `0600` by default, applies to every object the server creates: the listener `/dev/shm/<endpoint>.l`, which
 keeps its name, and the objects of each connection, whose names go once the client opened them. Peers of other accounts
-need read and write, so share a group with them and use `0660`. `ConnectOptions` ignores the mode.
+need read and write, so share a group with them and use `0660`. `ConnectOptions` ignores the mode: a client creates no
+object there, and locks bytes of the server's objects to show that it lives.
 
 ## Do the same for heaps
 
@@ -58,6 +60,7 @@ need read and write, so share a group with them and use `0660`. `ConnectOptions`
 // The owner applies all of it; an opener passes options with the same namespace.
 mpcabi::heap::HeapOptions heapOptions{};
 heapOptions.access = serverOptions.access;
+// reservedBytes 256 KiB, segmentBytes 64 KiB, maxSegments 4.
 const mpcabi::heap::ServerHeap heap{heapName.c_str(), 262144U, 65536U, 4U, heapOptions};
 ```
 
@@ -67,8 +70,7 @@ The owner applies the namespace, the SDDL and the mode to the heap's control obj
 
 ## Check from the peer's account
 
-Run a client or a heap opener as the peer's account; on Linux, [the minimal client](../../examples/minimal) takes the
-endpoint as its argument. A connect that the permissions refuse times out, and a heap open fails, with `errno 13`, or
-error 5 on Windows, in the message ([connect](../troubleshooting.md#connect-timeout),
-[heap](../troubleshooting.md#heap-open-failed)). On Linux, `ls -l /dev/shm/<endpoint>.l` shows the owner, group and mode
-of the listener.
+Run a client or a heap opener as the peer's account; [the minimal client](../../examples/minimal) takes the endpoint as
+its argument. A connect that the permissions refuse times out, and a heap open fails, with `errno 13`, or error 5 on
+Windows, in the message ([connect](../troubleshooting.md#connect-timeout), [heap](../troubleshooting.md#heap-open-failed)).
+On Linux, `ls -l /dev/shm/<endpoint>.l` shows the owner, group and mode of the listener.

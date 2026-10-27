@@ -18,7 +18,7 @@ Every process maps a heap at the address its owner chose, so a pointer into it i
 keep their plain `T*` parameters. Boost.Interprocess solves the same problem with offset pointers, which work at any
 address but would turn every pointer of a C API into a type of the library. The price of the fixed address is the
 window: the owner reserves the whole heap's range at creation, and a process can open the heap only while nothing else
-lies in that range ([sharp bit 15](../sharp-bits.md#15-open-a-heap-before-you-connect)).
+lies in that range ([shared heap](../guides/shared-heap.md#open-it-in-the-peer)).
 
 ## Transfer kinds
 
@@ -30,6 +30,10 @@ lies in that range ([sharp bit 15](../sharp-bits.md#15-open-a-heap-before-you-co
 | `Custom` | what its adapter writes and reads back | none |
 | `Handle` | a pointer as an integer, never dereferenced | none |
 | `Callback` | null, or a callback registered on the connection | function pointers |
+
+`Handle` suits a pointer that only its own process dereferences, such as a handle that a server gave a client it trusts.
+A server that does not trust its clients hands out ids from a table instead
+([pass handles as ids](../guides/wrap-a-c-api.md#pass-handles-as-ids)).
 
 Each call carries a fingerprint of the shape of its signature, kinds included, which the server compares before it reads
 an argument; what the types mean is not in it

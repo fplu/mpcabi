@@ -24,6 +24,7 @@ namespace mpcabi::rpc::detail
         using Result = TResult;
         using Parameters = std::tuple<TParameters...>;
         static constexpr std::size_t Arity = sizeof...(TParameters);
+        static constexpr bool IsNoexcept = false;
 
         /// The type rebuilt from its parts. MSVC instantiates a function template for decltype(&f), where f has a
         /// const pointer parameter, apart from the one for the same type spelled otherwise; class templates get one.
@@ -33,6 +34,7 @@ namespace mpcabi::rpc::detail
     template <typename TResult, typename... TParameters>
     struct FunctionTraits<TResult (*)(TParameters...) noexcept> : FunctionTraits<TResult (*)(TParameters...)>
     {
+        static constexpr bool IsNoexcept = true;
         using Canonical = TResult (*)(TParameters...) noexcept;
     };
 

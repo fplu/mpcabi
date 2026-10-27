@@ -3,6 +3,7 @@
 
 #include "client_internal.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -11,20 +12,34 @@
 #include <mpcabi/rpc/error.hpp>
 #include <mpcabi/rpc/limits.hpp>
 #include <string>
-#include <utility>
 
 namespace mpcabi::rpc::detail
 {
     MPCABI_BEGIN_NAMESPACE
 
     BoundSlot TrampolinePool::bind(const std::weak_ptr<ClientCore>& core, const std::uint64_t serial,
-                                   const char* const name)
+                                   const char* const name, const FunctionBytes& standIn,
+                                   const std::chrono::milliseconds timeout)
     {
         const thread::LocalMutexGuard lock{mutex_};
         for (std::size_t index = 0U; index < slots_.size(); ++index)
         {
             if ((slots_[index].serial == serial) && (slots_[index].name == name))
             {
+                if (slots_[index].standIn != standIn)
+                {
+                    fail<RpcError>(mpcabi::detail::LastErrorCode::InvalidArgument,
+                                   "cannot bind function \"" + std::string{name} +
+                                       "\" with this stand-in: this Client binds it with this signature and another "
+                                       "stand-in or none");
+                }
+                if (slots_[index].timeout != timeout)
+                {
+                    fail<RpcError>(mpcabi::detail::LastErrorCode::InvalidArgument,
+                                   "cannot bind function \"" + std::string{name} +
+                                       "\" with this timeout: this Client binds it with this signature and another "
+                                       "timeout or none");
+                }
                 return BoundSlot{index, false};
             }
         }
@@ -53,18 +68,26 @@ namespace mpcabi::rpc::detail
         slot.core = core;
         slot.serial = serial;
         slot.name = name;
+        slot.standIn = standIn;
+        slot.timeout = timeout;
         slot.nextFree = NoSlot;
         return BoundSlot{index, true};
     }
 
-    std::pair<std::shared_ptr<ClientCore>, const char*> TrampolinePool::target(const std::size_t index) noexcept
+    TrampolineTarget TrampolinePool::target(const std::size_t index) noexcept
     {
         const thread::LocalMutexGuard lock{mutex_};
         if ((index >= slots_.size()) || (slots_[index].serial == 0U))
         {
-            return {nullptr, nullptr};
+            return TrampolineTarget{nullptr, nullptr, nullptr, nullptr, NoTimeout};
         }
-        return {slots_[index].core.lock(), slots_[index].name};
+        return TrampolineTarget{slots_[index].core.lock(), nullptr, nullptr, slots_[index].name, slots_[index].timeout};
+    }
+
+    FunctionBytes TrampolinePool::standIn(const std::size_t index) noexcept
+    {
+        const thread::LocalMutexGuard lock{mutex_};
+        return (index < slots_.size()) ? slots_[index].standIn : FunctionBytes{};
     }
 
     void TrampolinePool::release(const std::uint64_t serial) noexcept
@@ -111,19 +134,41 @@ namespace mpcabi::rpc::detail
     {
         try
         {
-            std::pair<std::shared_ptr<ClientCore>, const char*> bound = pool.target(index);
-            if (bound.first == nullptr)
+            TrampolineTarget target = pool.target(index);
+            if (target.core == nullptr)
             {
                 fail<TransportError>(mpcabi::detail::LastErrorCode::Closed,
                                      "the Client of this function pointer is closed");
             }
-            ClientCore& core = *bound.first;
-            return TrampolineTarget{std::move(bound.first), &core.connection(), &core, bound.second};
+            target.connection = &target.core->connection();
+            target.context = target.core.get();
+            return target;
         }
         catch (...)
         {
             rethrowAsRpcError();
         }
+    }
+
+    void failTimedOutCall(const TrampolineTarget& target)
+    {
+        try
+        {
+            target.core->close();
+            fail<TransportError>(mpcabi::detail::LastErrorCode::Timeout,
+                                 "the call of " + std::string{target.name} + " got no reply within its timeout of " +
+                                     std::to_string(target.timeout.count()) +
+                                     " ms; its outcome is unknown and the Client is closed");
+        }
+        catch (...)
+        {
+            rethrowAsRpcError();
+        }
+    }
+
+    FunctionBytes trampolineStandIn(TrampolinePool& pool, const std::size_t index) noexcept
+    {
+        return pool.standIn(index);
     }
 
     MPCABI_END_NAMESPACE

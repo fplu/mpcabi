@@ -69,7 +69,8 @@ if(WIN32)
 endif()
 
 mpcabi_add_library_test(mpcabi_rpc_tests rpc test_stack.cpp test_registry.cpp test_rpc.cpp test_rpc_build.cpp
-                        test_rpc_api.cpp test_rpc_metadata.cpp test_rpc_snippets.cpp)
+                        test_rpc_api.cpp test_rpc_failure.cpp test_rpc_metadata.cpp test_rpc_snippets.cpp
+                        test_rpc_timeout.cpp)
 target_link_libraries(mpcabi_rpc_tests PRIVATE mpcabi::rpc mpcabi::heap)
 target_include_directories(mpcabi_rpc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 if(WIN32)
@@ -288,8 +289,8 @@ endif()
 
 # The code that pages and headers show, in tests/docs: C++ in one executable, C built as C99. The C++ snippets open
 # heaps, so they carry the heap label, which the tsan preset leaves out.
-mpcabi_add_library_test(mpcabi_doc_snippet_tests "docs;heap" docs/callbacks.cpp docs/defaults.cpp docs/pass_buffers.cpp
-                        docs/permissions.cpp docs/sharp_bits.cpp)
+mpcabi_add_library_test(mpcabi_doc_snippet_tests "docs;heap" docs/callbacks.cpp docs/defaults.cpp docs/errors.cpp
+                        docs/getting_started.cpp docs/pass_buffers.cpp docs/permissions.cpp docs/sharp_bits.cpp)
 target_link_libraries(mpcabi_doc_snippet_tests PRIVATE mpcabi::rpc mpcabi::heap)
 add_executable(mpcabi_doc_c_snippet_tests docs/c_api.c)
 target_link_libraries(mpcabi_doc_c_snippet_tests PRIVATE mpcabi::heap)

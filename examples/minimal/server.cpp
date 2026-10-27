@@ -7,17 +7,18 @@
 #include <mpcabi/rpc.hpp>
 #include <mutex>
 
-//! [server-functions]
 namespace
 {
     std::mutex gMutex;
     mpcabi::rpc::Server* gServer = nullptr;
     bool gStopRequested = false;
 
+    //! [add]
     int add(const int left, const int right)
     {
         return left + right;
     }
+    //! [add]
 
     // A client can call stop() before main() publishes the Server: publish() then applies the request.
     void stop()
@@ -40,7 +41,6 @@ namespace
         }
     }
 } // namespace
-//! [server-functions]
 
 int main(const int argc, char** const argv)
 {

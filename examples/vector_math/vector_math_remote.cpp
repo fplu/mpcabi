@@ -7,11 +7,13 @@
 #include "vector_math.hpp"
 #include "vector_math_wire.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <mpcabi/heap.hpp>
 #include <mpcabi/rpc.hpp>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace vector_math
@@ -40,15 +42,37 @@ namespace vector_math
             }
         }
 
+        // Opens heap `name`, trying again for up to 10 s while the server has not created it.
+        mpcabi::heap::ClientHeap openHeap(const char* const name)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+            while (true)
+            {
+                try
+                {
+                    return mpcabi::heap::ClientHeap{name};
+                }
+                catch (const mpcabi::heap::HeapError&)
+                {
+                    if (std::chrono::steady_clock::now() >= deadline)
+                    {
+                        throw;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                }
+            }
+        }
+
         //! [remote-state]
-        /// What the remote API holds from initialize() to shutdown(). Members go in reverse order, so the callback
-        /// registrations end while the connection is open.
+        /// What the remote API holds from initialize() to shutdown(). Members are built in order, so the heap opens
+        /// before connect() maps anything, and destroyed in reverse order, so the callback registrations end while the
+        /// connection is open.
         struct Remote final
         {
             explicit Remote(const ClientConfig& config);
 
-            rpc::Client client;
             mpcabi::heap::ClientHeap heap;
+            rpc::Client client;
             OnRange onRange;
             Predicate predicate;
             wire::OpenVector openVector;
@@ -73,9 +97,8 @@ namespace vector_math
         //! [remote-state]
 
         Remote::Remote(const ClientConfig& config)
-            : client{rpc::connect(config.endpoint)}, // waits for the server, which creates its heap first
-              heap{config.heapName}, onRange{config.onRange}, predicate{config.predicate},
-              openVector{client.get<wire::OpenVector>("open_vector")},
+            : heap{openHeap(config.heapName)}, client{rpc::connect(config.endpoint)}, onRange{config.onRange},
+              predicate{config.predicate}, openVector{client.get<wire::OpenVector>("open_vector")},
               closeVector{client.get<wire::CloseVector>("close_vector")}, length{client.get<wire::Length>("length")},
               getAt{client.get<wire::GetAt>("get_at")}, loadRange{client.get<wire::LoadRange>("load_range")},
               sumBuffer{client.get<wire::SumBuffer>("sum_buffer")}, writeAt{client.get<wire::WriteAt>("write_at")},
@@ -147,7 +170,7 @@ namespace vector_math
             case wire::Status::InvalidArgument:
                 throw std::invalid_argument{"invalid vector argument or file"};
             case wire::Status::CallFailed:
-                // The policy value says that the call failed; the last error of this thread says why.
+                // FailureValue<Status> says that the call failed; the last error of this thread says why.
                 throw rpc::RpcError{mpcabi::lastErrorCode(), mpcabi::lastErrorMessage()};
             default:
                 throw std::runtime_error{"the vector server failed"};
@@ -264,6 +287,7 @@ namespace vector_math
         const std::uint32_t* range = nullptr;
         check(state.loadRange(id(file), offset, count, {&range, 1U}));
         // The server allocated the range in its heap, which this process maps at the same address.
+        // heap() returns the SharedHeap that ClientHeap wraps, which has contains().
         if ((range != nullptr) && !state.heap.heap().contains(range))
         {
             throw std::runtime_error{"the server returned a range outside its heap"};
@@ -275,7 +299,7 @@ namespace vector_math
     {
         if (gRemote != nullptr)
         {
-            // Any process that maps the heap may free its blocks.
+            // Any process that maps the heap may free its blocks. free takes a non-const pointer, as std::free does.
             gRemote->heap.free(const_cast<std::uint32_t*>(values));
         }
     }

@@ -137,12 +137,12 @@ namespace mpcabi::rpc::detail
         }
     }
 
-    /// Throws RpcError InvalidArgument naming `field` unless 1 ms <= `period` <= 1 h.
-    inline void validateLivenessPeriod(const std::chrono::milliseconds period, const char* const field)
+    /// Throws RpcError InvalidArgument naming `field` unless 1 ms <= `duration` <= 1 h.
+    inline void validateDuration(const std::chrono::milliseconds duration, const char* const field)
     {
-        if ((period < std::chrono::milliseconds{1}) || (period > std::chrono::hours{1}))
+        if ((duration < std::chrono::milliseconds{1}) || (duration > std::chrono::hours{1}))
         {
-            failInvalidSetting(std::string{field} + " is " + std::to_string(period.count()) +
+            failInvalidSetting(std::string{field} + " is " + std::to_string(duration.count()) +
                                " ms; it must be between 1 ms and 1 h");
         }
     }
@@ -161,7 +161,7 @@ namespace mpcabi::rpc::detail
     inline void validateServerSettings(const ServerSettings& settings)
     {
         validateStackBytes(settings.stackBytes, "ServerOptions::stackBytes");
-        validateLivenessPeriod(settings.livenessPeriod, "ServerOptions::livenessPeriod");
+        validateDuration(settings.livenessPeriod, "ServerOptions::livenessPeriod");
         validateHandshakeTimeout(settings.handshakeTimeout, "ServerOptions::handshakeTimeout");
         if ((settings.maxLinksPerConnection == 0U) || (settings.maxLinksPerConnection > 65535U))
         {
@@ -178,7 +178,7 @@ namespace mpcabi::rpc::detail
     inline void validateConnectSettings(const ConnectSettings& settings)
     {
         validateHandshakeTimeout(settings.handshakeTimeout, "ConnectOptions::handshakeTimeout");
-        validateLivenessPeriod(settings.livenessPeriod, "ConnectOptions::livenessPeriod");
+        validateDuration(settings.livenessPeriod, "ConnectOptions::livenessPeriod");
     }
 
     MPCABI_END_NAMESPACE

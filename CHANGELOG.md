@@ -6,6 +6,16 @@ the API, the wire protocol and the heap layout ([compatibility](docs/reference/c
 
 ## [Unreleased]
 
+### Added
+
+- A failed call through a `noexcept` function pointer reports the failure through the C prototype's own convention.
+  `rpc::FailureValue<E>` gives an error type, an enum, a class or a pointer to one, the value that a failed call
+  returns and writes through each non-null `E*` parameter. `Client::get<T>(name, standIn)` and `getManual()` take a
+  stand-in of type `T`, whose result a failed call returns, for `int` statuses and `errno`.
+- `Client::get<T>(name, timeout)` and `get<T>(name, timeout, standIn)`: a timeout of 1 ms to 1 h for the calls through
+  one function pointer. A call that waits longer fails with `TransportError` (`Timeout`) and closes the `Client`; the
+  server function runs on. Without a timeout, a call still waits without a time limit.
+
 ## [0.1.0] - 2026-10-25
 
 The first public release.
@@ -54,8 +64,8 @@ limits.
 - The options `MPCABI_WARNINGS_AS_ERRORS`, `MPCABI_ENABLE_DEV_TARGETS`, `MPCABI_ALLOW_UNTESTED_ARCHITECTURE`,
   `MPCABI_SANITIZE`, `MPCABI_BUILD_BENCHMARKS`, `MPCABI_REQUIRE_PYTHON_TEST`, `MPCABI_POSIX_PRIORITY_INHERITANCE` and
   `MPCABI_BUILD_DOCS`, which builds the API reference.
-- The examples `minimal`, `tutorial`, `heap_proxy` and `c_facade`, a C facade over the C++ client that C programs and
-  Python's ctypes load.
+- The examples `minimal`, `tutorial`, `vector_math`, `heap_proxy` and `c_facade`, a C facade over the C++ client that C
+  programs and Python's ctypes load.
 - Documentation: getting started, sharp bits, guides, concepts, reference pages and troubleshooting.
 
 [Unreleased]: https://github.com/fplu/mpcabi/compare/v0.1.0...HEAD

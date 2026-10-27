@@ -125,6 +125,7 @@ namespace vector_math::engine
             {
                 if (gServerHeap != nullptr)
                 {
+                    // free takes a non-const pointer, as std::free does.
                     gServerHeap->free(const_cast<std::uint32_t*>(values));
                 }
                 return;

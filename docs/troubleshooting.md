@@ -8,7 +8,7 @@ of a failed system call ([system call](#system-call)).
 | `connect()` fails after the handshake timeout | [no listener answered](#connect-timeout), [no answer to the request](#connect-unanswered) |
 | `connect()` fails at once | [slots busy](#listener-full), [server stopping](#server-stopping), [versions or limits differ](#protocol-mismatch), [name or option refused](#refused-option) |
 | The `Server` constructor throws | [endpoint in use](#endpoint-in-use), [name or option refused](#refused-option), [callback types](#callback-registration) |
-| A call throws | [signature](#signature-mismatch), [not bound](#not-bound), [failed on the peer](#remote-error), [connection closed](#closed), [limit](#limit), [thread exiting](#thread-exiting), [watcher thread](#watcher-call), [data of the call](#pushed-data) |
+| A call throws | [signature](#signature-mismatch), [not bound](#not-bound), [failed on the peer](#remote-error), [connection closed](#closed), [timeout](#call-timeout), [limit](#limit), [thread exiting](#thread-exiting), [watcher thread](#watcher-call), [data of the call](#pushed-data) |
 | A call never returns | [never returns](#hang) |
 | A callback cannot be registered or read | [callbacks](#callback-registration) |
 | Creating a heap fails | [sizes](#heap-size), [name in use](#heap-name-in-use), [`/dev/shm` full](#dev-shm-full), [fault backend](#fault-backend) |
@@ -17,7 +17,7 @@ of a failed system call ([system call](#system-call)).
 | Windows: access is denied | [sessions and accounts](#windows-access) |
 | A message names a field of a shared object | [damaged objects](#peer-damage) |
 | Threads, memory or handles run out | [resources](#resources) |
-| The build or the link fails | [build](#build), [static assertion](#static-assert) |
+| Configure, the build or the link fails | [configure and compiler](#configure), [limit macros and link](#build), [static assertion](#static-assert) |
 | A system call failed | [system call](#system-call) |
 
 <a id="connect-timeout"></a>
@@ -33,12 +33,12 @@ of a failed system call ([system call](#system-call)).
   - Windows: the server's objects are in another namespace or session; give `ConnectOptions::access` and
     `ServerOptions::access` the same `objectNamespace` ([permissions](guides/permissions.md#choose-the-namespace));
   - Linux: systemd-logind removed the server's objects when its user's last session ended (`RemoveIPC=yes`)
-    ([how to corrupt](how-to-corrupt.md#removing-names-that-are-in-use)).
+    ([damage](how-to-corrupt.md#removing-names-that-are-in-use)).
 - Access is denied (`errno 13`, or `error 5`): let the client's account open the server's objects
   ([permissions](guides/permissions.md)).
 - `the listener is not published`: the server was starting or stopping; retry.
 - A field of the listener, such as `listener slotCount is <number>, not <number>`: another kind of object holds the
-  name, or a process wrote into it ([how to corrupt](how-to-corrupt.md#writing-into-heap-or-connection-memory)).
+  name, or a process wrote into it ([damage](how-to-corrupt.md#writing-into-heap-or-connection-memory)).
 
 <a id="connect-unanswered"></a>
 
@@ -67,8 +67,9 @@ the server gave connection <control block name> up before this client attached
 
 ## `all <number> listener slots of endpoint <endpoint> are busy; retry`
 
-`RpcError` (`Exhausted`): 64 clients are connecting to the server at that moment. Each holds its slot until its connect
-ends, and a client that hangs until it goes on or ends.
+`RpcError` (`Exhausted`): 64 clients are connecting to the server at that moment, a limit that no option changes
+([fixed limits](reference/limits.md#fixed-limits)). Each holds its slot until its connect ends, and a client that
+hangs until it goes on or ends.
 
 <a id="server-stopping"></a>
 
@@ -95,7 +96,7 @@ the request depth <number> exceeds MPCABI_MAX_FRAME_DEPTH = <number>
 `<option>` names a limit, such as `MPCABI_MAX_OBJECT_NAME_BYTES`, that connect compares. The data model differs only
 for a build of another kind than every supported one. The depth message comes in a `RemoteError` (`Exhausted`) when a
 call nests deeper than a peer built with a smaller `MPCABI_MAX_FRAME_DEPTH` allows. Build every peer from one release
-with the same limits ([how to corrupt](how-to-corrupt.md#mixing-builds)).
+with the same limits ([damage](how-to-corrupt.md#mixing-builds)).
 
 <a id="endpoint-in-use"></a>
 
@@ -136,6 +137,8 @@ function name "<first 32 bytes of the name>..." is not shorter than MPCABI_MAX_F
 cannot bind function "<function>": the prefix __mpcabi_ is reserved
 cannot bind function "<function>": the pointer is null
 function "<function>" is bound already
+the timeout of function "<function>" is <number> ms; it must be between 1 ms and 1 h
+cannot bind function "<function>" with this timeout: this Client binds it with this signature and another timeout or none
 a callback type name must not be null and must be shorter than MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES = <number> bytes
 <field> is <number> ms; it must be between 1 ms and 1 h
 <field> is <number> ms; it must be at most 1 h
@@ -184,8 +187,7 @@ Declare each signature once, in a header that both sides include
 
 `RpcError` (`InvalidName`), after `the peer refused the call of <function>: `: the server binds no function of that
 name. The two sides spell it differently, the server bound it after it started
-([sharp bit 8](sharp-bits.md#8-bind-every-function-before-you-build-the-server)), or another program serves the
-endpoint.
+([getting started](getting-started.md#call-a-function-in-another-process)), or another program serves the endpoint.
 
 <a id="remote-error"></a>
 
@@ -239,7 +241,18 @@ the server of endpoint <endpoint> was started before fork; it is not usable in t
 ```
 
 Connect again, and get new function pointers from the new `Client`
-([sharp bit 11](sharp-bits.md#11-kept-pointers-can-reach-another-connection)).
+([sharp bit 9](sharp-bits.md#9-kept-pointers-can-reach-another-connection)).
+
+<a id="call-timeout"></a>
+
+## `the call of <function> got no reply within its timeout of <number> ms`
+
+`TransportError` (`Timeout`), or the last error of a `noexcept` pointer, with
+`; its outcome is unknown and the Client is closed` added: the call waited longer than the timeout that `get()` gave
+its pointer, and closed the `Client`. The server function runs on and may finish
+([sharp bit 5](sharp-bits.md#5-a-transporterror-during-a-call-leaves-the-outcome-unknown)); the other calls of the
+`Client` fail as after `close()`. Connect again. If the server is slow rather than hung, give the pointer a longer
+timeout ([threading](concepts/threading.md#timeouts)).
 
 <a id="limit"></a>
 
@@ -267,8 +280,9 @@ stack overflow
 
 Give a `ServerOptions` field another value when the server starts; configure mpcabi with another `MPCABI_MAX_*` limit
 for every module and peer ([limits](reference/limits.md)); close the `Client`s that you no longer use, which frees
-their function pointers. `stack overflow` means that the arguments, the pushed data or the result exceed the stack:
-raise `ServerOptions::stackBytes`, or pass large data through the heap
+their function pointers. No option changes the 16 copy-backs of a call
+([fixed limits](reference/limits.md#fixed-limits)). `stack overflow` means that the arguments, the pushed data or the
+result exceed the stack: raise `ServerOptions::stackBytes`, or pass large data through the heap
 ([pass buffers](guides/pass-buffers.md#raise-the-stack-size)). A thread's first call beyond
 `ServerOptions::maxResponderThreads` server threads fails with a message that ends with
 `its responder thread limit is reached (ServerOptions::maxResponderThreads)`. The connection ids and the link serials
@@ -306,12 +320,12 @@ Check where the threads wait: in a debugger, mpcabi's threads are named `mpcabi-
 connection), `mpcabi-s` (one per calling client thread), `mpcabi-m` (one per `Client`) and `mpcabi-cb` (callbacks),
 and `stats()` of the `Client` and the `Server` counts links and threads. Causes:
 
-- The server function, or the server process, never returns: a call has no timeout
+- The server function, or the server process, never returns: a call has no timeout unless its function pointer has one
   ([sharp bit 4](sharp-bits.md#4-a-call-waits-without-a-timeout)).
 - A handler called the same server through a second `Client`
-  ([sharp bit 12](sharp-bits.md#12-nested-calls-through-two-clients-of-one-server-can-deadlock)).
+  ([sharp bit 10](sharp-bits.md#10-a-handler-that-calls-the-server-through-another-client-can-deadlock)).
 - The thread that closes the `Client` holds a lock that a running handler takes
-  ([sharp bit 16](sharp-bits.md#16-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)).
+  ([sharp bit 12](sharp-bits.md#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)).
 - On Windows, a `thread_local` destructor closes a `Client` or stops a `Server` while a library thread must start
   ([threading](concepts/threading.md#close-and-stop)).
 - A server function that runs on a thread of yours, nested in a callback that this thread called, destroys its
@@ -357,7 +371,7 @@ callback type names "<name>" and "<other name>" have one type id
 Give each callback type one wire name and one `CopyCString` list, declared by one module
 ([callbacks](guides/callbacks.md#declare-the-type-in-the-shared-header)); rename one of two names that hash to one id.
 A stub that the server calls after its registration ended returns the policy value, with `Closed` and one of these as
-its last error ([sharp bit 11](sharp-bits.md#11-kept-pointers-can-reach-another-connection)):
+its last error ([sharp bit 9](sharp-bits.md#9-kept-pointers-can-reach-another-connection)):
 
 <!-- message -->
 ```text
@@ -441,8 +455,8 @@ crashed processes left ([above](#heap-name-in-use)), or use fewer calling thread
 cannot run in this process. `<backend>` is `userfaultfd`, the Linux default, `SIGSEGV handler` or
 `vectored exception handler`. userfaultfd fails when:
 
-- the kernel refuses unprivileged use: with `vm.unprivileged_userfaultfd` at 0, it needs Linux 5.11 or later,
-  `CAP_SYS_PTRACE`, or the sysctl at 1;
+- the kernel refuses unprivileged use: `vm.unprivileged_userfaultfd` is 0, the process lacks `CAP_SYS_PTRACE`, and
+  Linux is older than 5.11;
 - a seccomp filter refuses the `userfaultfd` system call, as the default profile of Docker does;
 - the reason starts with `mlockall(MCL_FUTURE) is in effect`: the process locks its future mappings, so no page fault
   would reach the backend.
@@ -461,7 +475,7 @@ with code 77, which CTest reports as skipped; `MPCABI_REQUIRE_FAULT_BACKEND=1` m
 `OsError`:
 
 - the object does not exist (`errno 2`, `error 2`): the owner has not created the heap yet or closed it, or
-  systemd-logind removed it on Linux ([how to corrupt](how-to-corrupt.md#removing-names-that-are-in-use)); open the
+  systemd-logind removed it on Linux ([damage](how-to-corrupt.md#removing-names-that-are-in-use)); open the
   heap once the owner runs ([shared heap](guides/shared-heap.md#open-it-in-the-peer));
 - access is denied (`errno 13`, `error 5`): let the opener's account open the heap's objects
   ([permissions](guides/permissions.md#do-the-same-for-heaps)).
@@ -475,8 +489,8 @@ heap's lock `shared heap lock of <path>: <os message>`.
 
 `HeapError` (`OsError`) from opening a heap, or from creating one at a fixed base: another mapping of this process
 lies in the heap's address range, often an object of a connection made before the heap was opened. Open the heap
-before you connect ([sharp bit 15](sharp-bits.md#15-open-a-heap-before-you-connect)). Without a fixed base,
-`shared heap window: <os message>` means that the address space has no room for `reservedBytes`.
+before you connect ([shared heap](guides/shared-heap.md#open-it-in-the-peer)), or give the owner a fixed base.
+Without a fixed base, `shared heap window: <os message>` means that the address space has no room for `reservedBytes`.
 
 <a id="heap-not-ready"></a>
 
@@ -503,7 +517,7 @@ The first is `RuntimeError`, the second `Abandoned` (Windows). Create the heap a
 `HeapError` (`ProtocolMismatch`) from opening a heap that another build created. `<field>` is
 `shared heap layout version`, `pointer size`, `MPCABI_MAX_HEAP_SEGMENT_COUNT`, `MPCABI_MAX_OBJECT_NAME_BYTES`,
 `heap payload alignment` or `shared heap control block size`. Build the owner and the openers from one release with
-the same limits ([how to corrupt](how-to-corrupt.md#mixing-builds)). Other refusals of an open:
+the same limits ([damage](how-to-corrupt.md#mixing-builds)). Other refusals of an open:
 
 <!-- message -->
 ```text
@@ -521,7 +535,7 @@ name while this process opened it: open it again.
 
 ## Heap `malloc` returns null
 
-The last error says why, after `shared heap <name>: ` ([sharp bit 18](sharp-bits.md#18-heap-malloc-returns-null-and-only-the-owner-grows-the-heap)):
+The last error says why, after `shared heap <name>: ` ([sharp bit 14](sharp-bits.md#14-one-allocation-fits-in-one-segment-and-only-the-owner-grows-the-heap)):
 
 <!-- message -->
 ```text
@@ -537,7 +551,7 @@ The first two are `InvalidArgument`: allocate less, or create the heap with larg
 the owner, let the owner allocate. A segment that cannot be added or mapped gives
 `shared heap segment <path>: <os message>` or `could not map shared heap segment <index>: <os message>`, and an empty
 handle `shared heap handle is empty`. `free` sets `InvalidArgument` for a pointer that it ignores
-([how to corrupt](how-to-corrupt.md#freeing-a-block-twice-or-with-the-wrong-allocator)):
+([damage](how-to-corrupt.md#freeing-a-block-twice-or-with-the-wrong-allocator)):
 
 <!-- message -->
 ```text
@@ -553,7 +567,7 @@ shared heap free: the block is free already
 `Abandoned`, the last error of every heap call in every process: a process died inside a heap operation and left the
 allocator inconsistent, or the allocator's records failed a check, which the call that found them reported as
 `ProtocolMismatch` with `shared heap metadata failed validation: ...`. The heap stays retired: create a new one
-([how to corrupt](how-to-corrupt.md#killing-a-process-inside-a-heap-operation)).
+([damage](how-to-corrupt.md#killing-a-process-inside-a-heap-operation)).
 
 <a id="windows-access"></a>
 
@@ -591,8 +605,8 @@ invalid shared heap geometry: <field> <number>
 ```
 
 mpcabi checked a copy and refused it ([trust model](../SECURITY.md#trust-model)). Find the process that writes there
-([how to corrupt](how-to-corrupt.md#writing-into-heap-or-connection-memory)), and build every peer from one release
-([how to corrupt](how-to-corrupt.md#mixing-builds)).
+([damage](how-to-corrupt.md#writing-into-heap-or-connection-memory)), and build every peer from one release
+([damage](how-to-corrupt.md#mixing-builds)).
 
 <a id="resources"></a>
 
@@ -631,6 +645,21 @@ Free memory and handles, raise the limits of the process on threads and files (`
 calling threads per connection and a smaller `ServerOptions::stackBytes`, which sets the shared memory of each link
 ([limits](reference/limits.md#memory-per-link)).
 
+<a id="configure"></a>
+
+## Configure or the compiler fails
+
+- Configure stops with `mpcabi supports x86-64 only, not X86`: the shell loaded the 32-bit tools of Visual Studio.
+  Load the 64-bit tools ([getting started](getting-started.md#set-up)), then configure again with `--fresh`,
+  which drops the cached compiler.
+- `CMake 3.25 or higher is required`: install a newer CMake, for example with `uv tool install cmake`.
+- A warning fails the build, marked `-Werror` by GCC and Clang or `C2220` by MSVC: at top level, mpcabi turns its
+  warnings into errors, and a compiler newer than those that CI tests can warn of more
+  ([platforms](reference/platforms.md#operating-systems-architectures-and-compilers)). Configure with
+  `-DMPCABI_WARNINGS_AS_ERRORS=OFF`.
+- `find_package(mpcabi)` fails with `Could not find a package configuration file provided by "mpcabi"`: add the prefix
+  that mpcabi was installed into to `CMAKE_PREFIX_PATH` ([CMake](guides/cmake-integration.md#use-find_package)).
+
 <a id="build"></a>
 
 ## `MPCABI_<MACRO> differs from the value mpcabi was built with (MPCABI_CONFIGURED_<MACRO>)`
@@ -660,6 +689,9 @@ a callback is a function pointer
 a callback type is a function pointer type
 a callback handler is called as handler(CallbackCall&, parameters of T...)
 CallbackPolicy::onFailure must be noexcept
+a stand-in takes over the failed calls of a noexcept function pointer: declare T noexcept
+FailureValue<E> needs an enum, a class or a pointer to one; give an int or long status a stand-in instead
+FailureValue::onFailure must be noexcept
 CallbackStubSet<T, N> needs 1 <= N <= MPCABI_MAX_CALLBACK_SLOT_COUNT
 more CopyCString than MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT
 CopyCString<I> needs parameter I of type char* or const char*

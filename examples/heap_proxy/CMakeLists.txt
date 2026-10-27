@@ -1,4 +1,4 @@
-# One executable in three roles: the owner of a shared heap, a proxy that serves foo(), and the proxy's client.
+# One executable in three roles: a shared heap's owner, a proxy that serves measure_texts(), and the proxy's client.
 if(NOT TARGET mpcabi_example_stop_signals)
     add_subdirectory(../common ${CMAKE_CURRENT_BINARY_DIR}/common)
 endif()

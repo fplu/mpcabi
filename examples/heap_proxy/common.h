@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT */
 
 /* The C types of the functions of the heap_proxy example. The owner serves allocate_text, free_text and stop; the
- * proxy serves foo and stop. */
+ * proxy serves measure_texts and stop. */
 
 #pragma once
 
@@ -20,7 +20,7 @@ extern "C"
         size_t size;
     } HeapProxyStackString;
 
-    /** What foo returns instead of a length. */
+    /** What measure_texts returns instead of a length. */
     enum
     {
         HEAP_PROXY_BAD_TEXT = -1,       /**< shared_text lies outside the heap or has no terminator in its segment */
@@ -33,8 +33,8 @@ extern "C"
 
     /** Returns the bytes of stack_text and shared_text plus what print_line returned for a text of the owner, or a
      *  HEAP_PROXY_* value. */
-    typedef int (*HeapProxyFoo)(HeapProxyStackString stack_text, const char* shared_text,
-                                HeapProxyPrintLine print_line);
+    typedef int (*HeapProxyMeasureTexts)(HeapProxyStackString stack_text, const char* shared_text,
+                                         HeapProxyPrintLine print_line);
 
     /** Returns a copy of `text` in the heap, or NULL when the heap has no room for it. */
     typedef char* (*HeapProxyAllocateText)(HeapProxyStackString text);

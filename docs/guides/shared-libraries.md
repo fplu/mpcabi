@@ -45,7 +45,7 @@ static mpcabi is compiled with hidden symbols, so it stays inside the library th
 
 Link mpcabi into one module of the process: a shared mpcabi that the executable and every library use, or a static one
 in the only library that calls mpcabi, such as the facade. A second copy keeps state of its own
-([how to corrupt](../how-to-corrupt.md#mixing-builds)). With one shared mpcabi, handlers, function pointers and stub
+([damage](../how-to-corrupt.md#mixing-builds)). With one shared mpcabi, handlers, function pointers and stub
 sets compiled into a library share the threads and the last error of the executable: a call that a library's handler
 makes nests in the call that waits for it ([tests/shared_library](../../tests/shared_library)).
 
@@ -125,8 +125,9 @@ def load_facade(path):
     return facade
 ```
 
-Run the script with `uv run --no-project --python 3.12 python facade.py <library> <endpoint>`. The test
-`mpcabi_c_facade_python_tests` does so when configure finds uv, which `MPCABI_UV_EXECUTABLE` names.
+Run the script with Python 3.8 or later, `python3 facade.py <library> <endpoint>`: it needs only the standard library
+([commands](../../examples/c_facade/README.md#build-and-run)). The test `mpcabi_c_facade_python_tests` runs it through
+uv, with CPython 3.12, when configure finds uv, which `MPCABI_UV_EXECUTABLE` names.
 
 ## Unload in order
 

@@ -516,7 +516,7 @@ namespace
                                           static_cast<void>(extra);
                                       }));
 
-            for (const unsigned threads : {1U, 2U, 4U, 8U})
+            for (const unsigned threads : {2U, 4U, 8U})
             {
                 // Each thread calls through a connection of its own.
                 results.push_back(measureParallel(std::to_string(threads) + " sessions in parallel, add()", threads,
@@ -536,7 +536,7 @@ namespace
                                                       return calls;
                                                   }));
             }
-            for (const unsigned threads : {1U, 2U, 4U, 8U})
+            for (const unsigned threads : {2U, 4U, 8U})
             {
                 // Every thread calls through the function pointer of the one Client; each gets a link and a server
                 // thread.

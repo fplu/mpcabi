@@ -14,6 +14,23 @@ A `Server` serves a copy of a `FunctionCollection` under an endpoint name, and `
 call writes its arguments into memory that both processes map, wakes a thread of the server and sleeps until the reply.
 There is no socket and no serialization format: arguments travel as their bytes ([payload model](payload-model.md)).
 
+## Function pointers and callback stubs
+
+`Client::get<T>()` returns an ordinary function pointer of type `T`, which you call and store like any other. It points
+to a thunk, a small function that mpcabi compiles from `T` in the client. Each module holds `MPCABI_MAX_FUNCTION_COUNT`
+thunks per signature, and `get()` binds a free one to the connection and the function name; a call through the thunk
+looks up that binding. The limit thus bounds the `get()` pointers of one signature that a module holds at once, for all
+its clients, and sets the code that each source file calling `get<T>()` compiles
+([limits](../reference/limits.md#build-time-limits)). A closed `Client` frees its thunks. Once all were used, a new
+`get()` takes the oldest freed one, and a pointer kept past its `Client` then calls the new binding
+([sharp bit 9](../sharp-bits.md#9-kept-pointers-can-reach-another-connection)).
+
+A callback stub goes the other way: a function of the server process that runs a client's handler. A
+`CallbackStubSet<T, N>` compiles `N` stubs of type `T`, and a registration binds a free one to its handler
+([callbacks](../guides/callbacks.md)). A stub has one address in the process, so the stubs of a type serve every
+connection of every `Server` there. Size `N` to the registrations of `T` that all clients hold at once; a stub that a
+client released counts until the server's release hook returned ([threading](threading.md#callbacks)).
+
 ## Listener, control block, links and watchers
 
 <!-- diagram -->

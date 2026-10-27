@@ -1,4 +1,6 @@
 40 + 2 = 42
 sum of 1 2 3 4 = 10
 squares: 1 4 9 16
+sum of 1 2 3 4 in a heap block = 10
+sum of 1 2 3 4 in the heap = 10
 count to 3: 1 2 3

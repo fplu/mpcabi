@@ -33,6 +33,12 @@ double average(const rpc::RemoteStackAddress<double> values)
 }
 ```
 
+The two signatures differ, and the call still matches: the fingerprint of a manual call comes from the result type of
+`T` and the types passed to `invoke()`, here `double (*)(RemoteStackAddress<double>)`
+([sharp bit 7](../sharp-bits.md#7-only-the-shape-of-a-signature-is-checked)). The parameters of `T` only shape the
+function that you call. `getManual()` returns a `ManualFunction`, an object that runs your encoder, so it cannot stand
+where a function pointer is expected.
+
 mpcabi checks where the values lie, never what they hold ([trust model](../../SECURITY.md#trust-model)).
 
 ## Get results through copy-back
@@ -67,8 +73,8 @@ void scale(const rpc::RemoteStackAddress<double> values, const double factor)
 ```
 
 For a buffer that only the server writes, `pushOutput()` reserves it in the call and registers its copy-back, as
-`squares` does in [getting started](../getting-started.md#copy-a-buffer-to-the-server-and-back). A call takes at most 16
-copy-backs.
+`squares` does in [getting started](../getting-started.md#pass-a-buffer). A call takes at most 16
+copy-backs ([fixed limits](../reference/limits.md#fixed-limits)).
 
 ## Pass a C string
 
@@ -161,7 +167,7 @@ struct IpcTypeTraits<HeapProxyStackString>
 
 `CallReader::pointer()` checks that the data lies in the call and is aligned. Both peers use the same traits: the
 signature check sees the type's transfer kind and size, not what its adapter writes.
-[Pass buffers](wrap-a-c-api.md#pass-buffers) in the C library guide wraps buffers with a copy-back this way.
+The `Out<T>` trait of [wrap a library](wrap-a-c-api.md#pass-buffers) adds a copy-back this way.
 
 ## Raise the stack size
 

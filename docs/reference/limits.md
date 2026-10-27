@@ -12,7 +12,7 @@ open a heap, and fail with `ProtocolMismatch` naming the option.
 |---|---|---|---|---|
 | `MPCABI_MAX_FUNCTION_COUNT` | 256 | 1..65535 | functions per `FunctionCollection`; `get<T>()` pointers of one signature in one module, for all clients | no |
 | `MPCABI_MAX_CALLBACK_TYPE_COUNT` | 64 | 1..4096 | callback types per `FunctionCollection` and per `Client`, and bound by all servers of a process | no |
-| `MPCABI_MAX_CALLBACK_SLOT_COUNT` | 64 | 1..4096 | `N` of `CallbackStubSet<T, N>`: registrations of type `T` at once in the process | no |
+| `MPCABI_MAX_CALLBACK_SLOT_COUNT` | 64 | 1..4096 | `N` of `CallbackStubSet<T, N>`: registrations of one callback type at once in the process, for all clients | no |
 | `MPCABI_MAX_CALLBACK_OBJECT_COUNT` | 256 | 1..65535 | registrations of one `Client` at once | no |
 | `MPCABI_MAX_FRAME_DEPTH` | 64 | 2..1024 | requests nested on one link, the outermost counting 1 | no |
 | `MPCABI_MAX_FUNCTION_NAME_BYTES` | 128 | 32..1024 | bytes of a function name, terminator included | connect |
@@ -24,18 +24,20 @@ open a heap, and fail with `ProtocolMismatch` naming the option.
 | `MPCABI_MAX_STACK_BYTES` | 16777216 (16 MiB) | 4096..1073741824 | `ServerOptions::stackBytes`, and the server stack size that a client accepts; sizes no buffer | connect |
 | `MPCABI_POSIX_PRIORITY_INHERITANCE` | 0 | 0..1 | [priority inheritance](#priority-inheritance); outside the inline namespace | no |
 
-A source file that calls `get<T>()` holds `MPCABI_MAX_FUNCTION_COUNT` thunks of `T`. Above about 15000, MSVC needs
+A source file that calls `get<T>()` holds `MPCABI_MAX_FUNCTION_COUNT` thunks of `T`
+([architecture](../concepts/architecture.md#function-pointers-and-callback-stubs)). Above about 15000, MSVC needs
 `/bigobj`, which the CMake targets pass to the code that links mpcabi.
 
 ## Runtime defaults
 
-The option structs, set field by field. A value out of range makes `connect()` or the `Server` constructor throw
-`RpcError` (`InvalidArgument`) naming the field.
+The option structs, set field by field, and the timeout of `Client::get()`. A value out of range makes `connect()`, the
+`Server` constructor or `get()` throw `RpcError` (`InvalidArgument`) naming the field or the function.
 
 | Field | Default | Range |
 |---|---|---|
 | `ConnectOptions::handshakeTimeout` | 10000 ms | at most 1 h; 0 or less fails each setup step at once |
 | `ConnectOptions::livenessPeriod` | 1000 ms | 1 ms..1 h; Linux only |
+| `timeout` of `Client::get()` | none: no time limit | 1 ms..1 h |
 | `ServerOptions::stackBytes` | 65536 bytes | 1..`MPCABI_MAX_STACK_BYTES`, rounded up to a multiple of 64 |
 | `ServerOptions::handshakeTimeout` | 10000 ms | at most 1 h; 0 or less fails each setup step at once |
 | `ServerOptions::livenessPeriod` | 1000 ms | 1 ms..1 h |
@@ -76,6 +78,20 @@ A longer name fails with `InvalidName`, never cut. The names of an endpoint's or
 characters to it (`os::MaxDerivedNameSuffixLength`), within `os::MaxSharedObjectNameBytes`, 157 bytes at the defaults.
 `MPCABI_MAX_OBJECT_NAME_BYTES` stops at 200 so that every such name fits Linux `NAME_MAX` (255) and, after `Global\`
 and the suffix of a Windows kernel object, `MAX_PATH` - 1 (259).
+
+## Fixed limits
+
+These bounds are not options.
+
+| Limit | Value | Beyond it |
+|---|---|---|
+| Copy-backs of one call | 16 | the next one throws `StackError` (`Exhausted`) |
+| Connects in progress on one endpoint (listener slots) | 64 | `connect()` throws `RpcError` (`Exhausted`) |
+| Unregistrations queued on one connection | 256 | the next one waits for room |
+| Text of a failure reply, such as a remote exception's | 255 bytes | cut |
+| Message of the last error | 255 bytes | cut |
+| Alignment of a value in a call | 64 bytes | does not compile |
+| Connection ids, and link serials, of one server | 2^32 - 1 each | a new connection or link fails with `Exhausted` |
 
 ## Memory per link
 

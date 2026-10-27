@@ -44,5 +44,5 @@ as `MPCABI_LINUX_FAULT_BACKEND` chooses at build time ([fault mapping](../concep
 | Peer death | seen at once: the dead peer's liveness mutex is abandoned | seen within `livenessPeriod`, 1 s by default: the peer's lock is free | [threading](../concepts/threading.md#liveness) |
 | Heap base alignment | 64 KiB | the page size | [shared heap](../guides/shared-heap.md#create-the-heap-in-the-owner) |
 | Signals | n/a | library threads block all but SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP and SIGSYS | [threading](../concepts/threading.md#library-threads) |
-| `fork()` | n/a | a child without exec cannot use its parent's connections | [sharp bit 17](../sharp-bits.md#17-fork-without-exec-while-connected-is-not-supported) |
-| Loader lock | a close or stop in `DllMain` or a DLL's static destructor can wait forever | n/a | [sharp bit 16](../sharp-bits.md#16-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks) |
+| `fork()` | n/a | a child without exec cannot use its parent's connections | [sharp bit 13](../sharp-bits.md#13-fork-without-exec-while-connected-is-not-supported) |
+| Loader lock | a close or stop in `DllMain` or a DLL's static destructor can wait forever | n/a | [sharp bit 12](../sharp-bits.md#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks) |

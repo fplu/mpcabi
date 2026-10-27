@@ -1,7 +1,20 @@
 # Sharp bits
 
 A call through mpcabi reads like a local call, but it copies only values, runs on threads that mpcabi chooses and can
-fail on its way. The code comes from [tests/docs/sharp_bits.cpp](../tests/docs/sharp_bits.cpp).
+fail on its way. The code comes from [tests/docs/sharp_bits.cpp](../tests/docs/sharp_bits.cpp). Read the first group,
+then those of the features that you use:
+
+- Every program: [1](#1-pointers-and-c-strings-are-not-copied) to
+  [7](#7-only-the-shape-of-a-signature-is-checked),
+  [9](#9-kept-pointers-can-reach-another-connection) and
+  [11](#11-each-calling-thread-takes-a-link-and-a-server-thread).
+- Callbacks: [8](#8-callbacks-run-on-other-threads) to
+  [10](#10-a-handler-that-calls-the-server-through-another-client-can-deadlock), and
+  [12](#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks).
+- Shared heaps: [14](#14-one-allocation-fits-in-one-segment-and-only-the-owner-grows-the-heap) and
+  [15](#15-system-calls-on-heap-memory-this-process-has-not-mapped-yet).
+- DLLs: [12](#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks).
+- `fork()`: [13](#13-fork-without-exec-while-connected-is-not-supported).
 
 ## 1. Pointers and C strings are not copied
 
@@ -36,8 +49,9 @@ std::size_t length(const rpc::RemoteStackAddress<char> text)
 }
 ```
 
-[Pass a buffer](guides/pass-buffers.md) shows the other ways, and a callback copies the strings that its stub set
-names in `CopyCString` ([callbacks](guides/callbacks.md#copy-pointer-arguments)).
+[Pass a buffer](guides/pass-buffers.md) shows the other ways and
+[why the two signatures match](guides/pass-buffers.md#pass-an-input-buffer), and a callback copies the strings that its
+stub set names in `CopyCString` ([callbacks](guides/callbacks.md#copy-pointer-arguments)).
 
 ## 2. A pointer means the same in both processes only inside the shared heap
 
@@ -57,7 +71,7 @@ shared heap, which every process that opens it maps at one address
 
 <!-- snippet: tests/docs/sharp_bits.cpp#pointer-server -->
 ```cpp
-// The string lies in the heap, at the same address in every process that maps the heap.
+// The string lies in gHeap, the server's ServerHeap, at the same address in every process that maps the heap.
 char* name()
 {
     char* const text = static_cast<char*>(gHeap->malloc(sizeof "server"));
@@ -122,6 +136,7 @@ bool close_session(const std::uint64_t id)
 
 ## 4. A call waits without a timeout
 
+<!-- test: DocSharpBits.TimeoutEndsACallAndClosesTheClient -->
 <!-- test: DocSharpBits.CloseEndsACallInProgress -->
 <!-- test: TransportLifecycle.CloseFromAnotherThreadFailsABlockedCall -->
 
@@ -131,9 +146,25 @@ bool close_session(const std::uint64_t id)
 client.get<void (*)()>("job")();
 ```
 
-No option bounds a call: the handshake timeout covers connecting and the setup of a thread's link. Only the server's
-death or the connection's close ends the wait early; mpcabi notices a peer that died, not one that hangs
-([threading](concepts/threading.md#no-timeout)). To give up on a call, close the `Client` from another thread:
+By default a call has no time limit: the handshake timeout covers only connecting and the setup of a thread's link.
+Only the server's death or the connection's close ends the wait early; mpcabi notices a peer that died, not one that
+hangs. Give the pointer a timeout, from 1 ms to 1 h, when you get it ([threading](concepts/threading.md#timeouts)):
+
+<!-- snippet: tests/docs/sharp_bits.cpp#wait-timeout -->
+```cpp
+// A call of job() that waits longer than 500 ms fails with TransportError (Timeout) and closes the Client.
+const auto job = client.get<void (*)()>("job", std::chrono::milliseconds{500});
+```
+
+A call past its timeout closes the whole `Client`, so every later call through it fails, and the server function runs
+on:
+
+<!-- message -->
+```text
+the call of <function> got no reply within its timeout of <number> ms; its outcome is unknown and the Client is closed
+```
+
+To give up on a call through a pointer without a timeout, close the `Client` from another thread:
 
 <!-- snippet: tests/docs/sharp_bits.cpp#wait-fix -->
 ```cpp
@@ -190,6 +221,14 @@ long long deposit(const std::uint64_t request, const long long amount)
 }
 ```
 
+<!-- snippet: tests/docs/sharp_bits.cpp#unknown-client -->
+```cpp
+// A repeat of request 7, as after a TransportError, returns the balance without adding 100 again.
+const auto deposit = client.get<long long (*)(std::uint64_t, long long)>("deposit");
+const long long first = deposit(7U, 100);
+const long long repeated = deposit(7U, 100);
+```
+
 ## 6. Exception types do not cross processes
 
 <!-- test: DocSharpBits.ServerExceptionArrivesAsRemoteError -->
@@ -216,7 +255,7 @@ the <call of function> failed on the peer: <what() of the exception>
 ```
 
 Return a status instead, and throw the exception again on the client
-([wrap a C library](guides/wrap-a-c-api.md#return-statuses-at-the-c-boundary)):
+([wrap a library](guides/wrap-a-c-api.md#return-statuses-across-processes)):
 
 <!-- snippet: tests/docs/sharp_bits.cpp#exception-fix -->
 ```cpp
@@ -271,60 +310,7 @@ functions.bind("half", static_cast<Half>(&half));
 
 The client then calls `client.get<Half>("half")`.
 
-## 8. Bind every function before you build the `Server`
-
-<!-- test: DocSharpBits.BindAfterTheServerStartedIsNotServed -->
-<!-- test: RpcFunctionCollection.ServerKeepsACopyOfTheCollection -->
-
-<!-- snippet: tests/docs/sharp_bits.cpp#bind-trap -->
-```cpp
-rpc::FunctionCollection functions;
-functions.bind("add", &add);
-const rpc::Server server{endpoint, functions};
-functions.bind("subtract", &subtract); // the Server serves its copy, without subtract
-```
-
-The `Server` serves a copy of the `FunctionCollection`, so a call of `subtract` fails with `RpcError` (`InvalidName`)
-and the reason `no function of this name is bound`. Bind every function first.
-
-## 9. One client's calls run on several server threads at once
-
-<!-- test: DocSharpBits.EachClientThreadHasAServerThreadOfItsOwn -->
-<!-- test: RpcThreads.EachClientThreadKeepsAServerThreadOfItsOwn -->
-
-<!-- snippet: tests/docs/sharp_bits.cpp#threads-trap -->
-```cpp
-// Two client threads that call add_one() at once race on gTotal.
-int gTotal = 0;
-
-int add_one()
-{
-    return ++gTotal;
-}
-```
-
-Each client thread that calls gets a server thread of its own, so two threads of one client run server functions at
-the same time ([threading](concepts/threading.md#thread-map)). Synchronize what server functions share; a
-`thread_local` holds what belongs to one client thread:
-
-<!-- snippet: tests/docs/sharp_bits.cpp#threads-fix -->
-```cpp
-std::atomic<int> gTotal{0};
-
-int add_one()
-{
-    return ++gTotal;
-}
-
-// Counts the calls of one client thread, which has a server thread of its own.
-int calls_of_this_thread()
-{
-    thread_local int calls = 0;
-    return ++calls;
-}
-```
-
-## 10. Callbacks run on other threads
+## 8. Callbacks run on other threads
 
 <!-- test: DocSharpBits.HandlerRunsOnTheWaitingThreadOrOnAThreadOfTheClient -->
 <!-- test: RpcCallbacks.KeptPointerRunsOnACallbackThreadInFiringOrder -->
@@ -358,7 +344,7 @@ client.get<void (*)(Tick)>("tick_now")(tick.get()); // the handler runs on this 
 client.get<void (*)(Tick)>("keep")(tick.get());
 ```
 
-## 11. Kept pointers can reach another connection
+## 9. Kept pointers can reach another connection
 
 <!-- test: DocSharpBits.ReleasedStubReachesTheNextRegistration -->
 <!-- test: RpcTrampolines.PoolOfASignatureFillsUpAndReusesTheSlotFreedFirst -->
@@ -399,91 +385,67 @@ rpc::ServerOptions serverOptions()
 }
 ```
 
-Call the kept pointer from a copy taken under that lock, after releasing it, as `report()` in the
-[callbacks guide](guides/callbacks.md#keep-it-and-fire-it-later) does. The first callback that a server thread makes
-outside a call of that client sets up a link, which waits for the connection's watcher thread; the hooks run on that
-thread, so a hook that waits for a lock that the firing thread holds stalls the callback until
+Copy the kept pointer under that lock, release the lock, then call the copy, as `report()` in the
+[callbacks guide](guides/callbacks.md#keep-it-and-fire-it-later) does. The hooks run on the connection's watcher
+thread, and no new link of the connection starts while one runs. A server thread's first callback outside a call of
+that client needs a new link, so a hook that waits for a lock that the firing thread holds stalls that callback until
 `ServerOptions::handshakeTimeout`. A copy called after the hook returned can still reach the next registration.
 
 Drop the `get()` pointers of a `Client` when you close it.
 
-## 12. Nested calls through two clients of one server can deadlock
+## 10. A handler that calls the server through another `Client` can deadlock
 
 <!-- test: DocSharpBits.HandlerCallsTheServerThroughTheSameClient -->
-<!-- test: TransportNesting.CrossConnectionNestingUsesTheOuterLink -->
+<!-- test: TransportNesting.NestedRequestRunsOnTheWaitingThread -->
 
 <!-- snippet: tests/docs/sharp_bits.cpp#reentry-server -->
 ```cpp
-// The server runs its functions one at a time.
-std::recursive_mutex gLock;
+// The server wraps a library that is not thread-safe: each function holds gLibrary while it calls the library.
+// The library lets its callback call it again, so the lock is recursive.
+std::recursive_mutex gLibrary;
 
 int lookup()
 {
-    const std::lock_guard<std::recursive_mutex> lock{gLock};
-    return 42;
+    const std::lock_guard<std::recursive_mutex> lock{gLibrary};
+    return 42; // stands for a library call
 }
 
-// Calls the client back while it holds gLock.
 void update(const Notify notify)
 {
-    const std::lock_guard<std::recursive_mutex> lock{gLock};
-    notify(1);
+    const std::lock_guard<std::recursive_mutex> lock{gLibrary};
+    notify(1); // stands for a library call that calls notify before it returns
 }
 ```
 
 <!-- snippet: tests/docs/sharp_bits.cpp#reentry-trap -->
 ```cpp
-// The handler calls lookup() through a second Client, so on another server thread, which waits for the
-// lock that update() holds while update() waits for the handler.
-rpc::Client second = rpc::connect(endpoint);
-const auto lookup = second.get<int (*)()>("lookup");
+// other is a second Client of the same server, which another part of the program opened.
+const auto lookup = other.get<int (*)()>("lookup");
 const rpc::CallbackGuard<Notify> notify = client.registerCallbackWithGuard<Notify>(
     "Notify", [lookup](rpc::CallbackCall&, short) { static_cast<void>(lookup()); });
-client.get<void (*)(Notify)>("update")(notify.get());
+client.get<void (*)(Notify)>("update")(notify.get()); // never returns
 ```
 
-A call nests in the call that it waits for only through the same connection
-([threading](concepts/threading.md#re-entrancy-per-connection)). Call the server through the `Client` whose call runs
-the handler, and keep one `Client` per server in a process:
+Each `Client` is a connection with server threads of its own. A call through `client` from the handler runs on the
+server thread that waits in `update()` and holds `gLibrary` already, as a local callback's call runs on the thread that
+called the library ([threading](concepts/threading.md#thread-map)). A call through `other` runs on another server
+thread, where `lookup()` waits for `gLibrary`, which `update()` holds until the handler returns. Call the server
+through the `Client` that registered the callback:
 
 <!-- snippet: tests/docs/sharp_bits.cpp#reentry-fix -->
 ```cpp
-// Through the same Client, lookup() runs on the server thread that waits in update() and holds the lock.
+int found = 0;
+// The handler calls through client, which registered it.
 const auto lookup = client.get<int (*)()>("lookup");
 const rpc::CallbackGuard<Notify> notify = client.registerCallbackWithGuard<Notify>(
     "Notify", [lookup, &found](rpc::CallbackCall&, short) { found = lookup(); });
 client.get<void (*)(Notify)>("update")(notify.get());
 ```
 
-Nesting across two servers works: a handler of one server's callback may call another server.
+A server function that releases its locks before it calls back, as `report()` in the
+[callbacks guide](guides/callbacks.md#keep-it-and-fire-it-later) does, avoids this deadlock.
 
-## 13. A `noexcept` function pointer reports failure through a value and the last error
-
-<!-- test: DocSharpBits.NoexceptPointerReturnsAValueAndSetsTheLastError -->
-<!-- test: RpcErrors.LastErrorFollowsTheNoexceptFailures -->
-
-<!-- snippet: tests/docs/sharp_bits.cpp#noexcept-trap -->
-```cpp
-// The server binds no value_at: the call fails and returns 0, as a call that succeeds may.
-const auto valueAt = client.get<int (*)(int) noexcept>("value_at");
-const int value = valueAt(5);
-```
-
-A call through a `noexcept` pointer type never throws: it records the failure as the thread's last error and returns
-`CallbackPolicy<T>::onFailure()`, a value-initialized result unless you specialize it
-([errors](reference/errors.md#handler-exceptions-and-the-policy-value)). Check the last error:
-
-<!-- snippet: tests/docs/sharp_bits.cpp#noexcept-fix -->
-```cpp
-mpcabi::clearLastError(); // a call that succeeds leaves the last error as it was
-const int checked = valueAt(5);
-if (mpcabi::lastErrorCode() != mpcabi::LastErrorCode::None)
-{
-    std::fprintf(stderr, "value_at failed: %s\n", mpcabi::lastErrorMessage());
-}
-```
-
-## 14. Each calling thread takes a link and a server thread
+## 11. Each calling thread takes a link and a server thread
 
 <!-- test: DocSharpBits.LinkLimitHoldsUntilAThreadReleasesItsLink -->
 <!-- test: RpcThreads.LinkLimitHoldsUntilAThreadReleasesItsLink -->
@@ -506,35 +468,7 @@ The threads of a pool keep their links as long as they live
 client.releaseCurrentThread();
 ```
 
-## 15. Open a heap before you connect
-
-<!-- test: DocSharpBits.HeapWindowInUseFailsTheOpen -->
-<!-- test: Os.VirtualAddressWindowReserveAtRejectsOccupiedAddress -->
-
-<!-- snippet: tests/docs/sharp_bits.cpp#heap-order-trap -->
-```cpp
-rpc::Client client = rpc::connect(endpoint);
-const mpcabi::heap::ClientHeap heap{heapName}; // can throw HeapError (OsError)
-```
-
-`connect()` maps the connection's objects where the system chooses, and nothing keeps the heap's range free. When one
-of them lies in that range, `ClientHeap` throws `HeapError` (`OsError`):
-
-<!-- message -->
-```text
-shared heap window at <address>: <os message>
-```
-
-Open the heap first ([shared heap](guides/shared-heap.md#open-it-in-the-peer)):
-
-<!-- snippet: tests/docs/sharp_bits.cpp#heap-order-fix -->
-```cpp
-// The heap's range is reserved before connect() maps anything.
-const mpcabi::heap::ClientHeap heap{heapName};
-rpc::Client client = rpc::connect(endpoint);
-```
-
-## 16. Close clients and destroy servers outside `DllMain`, DLL static destructors and handler locks
+## 12. Close clients and destroy servers outside `DllMain`, DLL static destructors and handler locks
 
 <!-- test: DocSharpBits.CloseWaitsForARunningHandler -->
 <!-- test: RpcTeardown.NoHandlerCallStartsOnceUnregisterReturned -->
@@ -555,7 +489,7 @@ or stop during which a library thread must start waits forever. A `Client` at na
 after `main()` returns. Release the lock first, and close the clients of a DLL before it unloads
 ([shutdown](guides/shutdown.md#prepare-a-module-for-unloading)).
 
-## 17. `fork()` without exec while connected is not supported
+## 13. `fork()` without exec while connected is not supported
 
 <!-- test: DocSharpBits.ForkedChildCannotUseTheConnection -->
 <!-- test: TransportMultiprocess.ForkChildCannotUseTheParentsConnection -->
@@ -568,10 +502,10 @@ A child that `fork()` made has none of mpcabi's threads. Its calls through the p
 the connection was created before fork; it is not usable in this process
 ```
 
-Fork before you connect or open a heap, or call `exec` in the child at once
-([how to corrupt](how-to-corrupt.md#forking-a-process-that-uses-mpcabi)).
+The child cannot use the parent's heaps either. Fork before you connect or open a heap, or call `exec` in the child at
+once ([damage](how-to-corrupt.md#forking-a-process-that-uses-mpcabi)).
 
-## 18. Heap `malloc` returns null, and only the owner grows the heap
+## 14. One allocation fits in one segment, and only the owner grows the heap
 
 <!-- test: DocSharpBits.MallocReturnsNullAndSaysWhy -->
 <!-- test: SharedHeapApi.OpenerCannotGrowAndSaysWhy -->
@@ -582,9 +516,9 @@ char* const block = static_cast<char*>(heap.malloc(size));
 std::memcpy(block, data, size);
 ```
 
-`malloc` never throws. It returns null and sets the last error when `size` exceeds `maxAllocationBytes()`, the room of
-one segment, or when no segment has room and this process may not add one: only the owner adds segments, up to the
-heap's maximum. The message says which, for example
+A block lies in one segment, so `malloc` returns null for a `size` above `maxAllocationBytes()` however much room the
+heap has left. Only the owner adds segments, up to the heap's maximum: in another process, `malloc` returns null once no
+segment has room. The last error says which, for example
 `an allocation takes 1 to maxAllocationBytes() bytes, which a larger segmentBytes raises`
 ([fault mapping](concepts/fault-mapping.md#owner-only-growth-and-the-allocation-limit)). Check the result:
 
@@ -598,7 +532,7 @@ if (block == nullptr)
 }
 ```
 
-## 19. System calls on heap memory this process has not mapped yet
+## 15. System calls on heap memory this process has not mapped yet
 
 <!-- test: DocSharpBits.RefreshMapsTheSegmentsAddedSince -->
 <!-- test: SharedHeapFaultMapping.SystemCallsSucceedOnLazySegmentsAfterRefresh -->
@@ -639,9 +573,13 @@ if (!heap.refresh())
   keep them all ([C API](reference/c-api.md#thread-safety-and-handle-ownership)).
 - A heap's name stays in use while a process has the heap open on Windows, and after its owner crashed on Linux until
   you remove `/dev/shm/<name>.heap.*` ([shared heap](guides/shared-heap.md#recreate-the-heap-after-its-owner-died)).
-- Peers must come from one release, built with the same limits ([how to corrupt](how-to-corrupt.md#mixing-builds)).
+- Peers must come from one release, built with the same limits ([damage](how-to-corrupt.md#mixing-builds)).
 - In a container, the userfaultfd backend can be refused
   ([fault mapping](concepts/fault-mapping.md#the-backends-and-choosing-one)).
+- On Linux, systemd-logind removes the endpoints and heaps of a user when the user's last login session ends, unless
+  `RemoveIPC=no` is set ([damage](how-to-corrupt.md#removing-names-that-are-in-use)).
+- The first heap that a process creates or opens installs a fault backend for the whole process, such as a SIGSEGV or
+  vectored exception handler ([FAQ](faq.md#does-mpcabi-install-signal-or-exception-handlers)).
 
 ## Report a missing sharp bit
 

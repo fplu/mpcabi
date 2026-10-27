@@ -223,7 +223,7 @@ namespace mpcabi::heap
     };
 
     /// Opens a heap that another process owns, at the owner's address.
-    /// \snippet heap_proxy/peer.cpp open-heap
+    /// \snippet tutorial/client.cpp open-heap
     class ClientHeap final
     {
       public:

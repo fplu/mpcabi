@@ -429,9 +429,10 @@ namespace mpcabi::rpc::detail
 
         /// Waits at the `side` end of `link` for the reply at `depth` and copies it into `reply`. A request
         /// at depth + 1 is the peer calling back while it serves this thread's request: it is dispatched here, on the
-        /// waiting thread, and the wait goes on.
-        void waitForReply(ThreadState& state, Connection& connection, const std::shared_ptr<Link>& link,
-                          const LinkSide side, const std::uint32_t depth, CallStacks& reply, const RequestHead& head)
+        /// waiting thread, and the wait goes on. Returns false, after closing the link, at `deadline` (call()).
+        bool waitForReply(ThreadState& state, Connection& connection, const std::shared_ptr<Link>& link,
+                          const LinkSide side, const std::uint32_t depth, CallStacks& reply, const RequestHead& head,
+                          const Clock::time_point deadline)
         {
             MessageHeader snapshot;
             try
@@ -439,14 +440,22 @@ namespace mpcabi::rpc::detail
                 for (;;)
                 {
                     std::uint32_t observed = 0U;
-                    if (link->receive(side, snapshot, observed, Clock::time_point::max(), false) !=
-                        ReceiveResult::Message)
+                    const ReceiveResult received = link->receive(side, snapshot, observed, deadline, false);
+                    const bool nested = (received == ReceiveResult::Message) && isRequestKind(snapshot.kind) &&
+                                        (snapshot.depth == (depth + 1U));
+                    if ((received == ReceiveResult::TimedOut) || (nested && (Clock::now() >= deadline)))
+                    {
+                        // A late reply would leave the link out of step.
+                        link->closeLocal();
+                        return false;
+                    }
+                    if (received != ReceiveResult::Message)
                     {
                         fail<TransportError>(LastErrorCode::Closed, "the connection closed during the " +
                                                                         requestLabel(head) +
                                                                         "; its outcome is unknown");
                     }
-                    if (isRequestKind(snapshot.kind) && (snapshot.depth == (depth + 1U)))
+                    if (nested)
                     {
                         // Nested requests are served whatever STOPPING says, so a dispatch in progress at a server
                         // stop finishes. A reply that cannot be sent leaves the link closed, and the next
@@ -472,7 +481,7 @@ namespace mpcabi::rpc::detail
                     }
                     link->readRegion(side, snapshot.regionB, true, reply.result);
                     link->consume(side);
-                    return;
+                    return true;
                 }
             }
             catch (...)
@@ -642,7 +651,8 @@ namespace mpcabi::rpc::detail
         }
     }
 
-    void call(Connection& connection, const RequestHead& head, SharedStack& arguments, CallStacks& reply)
+    bool call(Connection& connection, const RequestHead& head, SharedStack& arguments, CallStacks& reply,
+              const std::chrono::milliseconds timeout)
     {
         try
         {
@@ -700,7 +710,10 @@ namespace mpcabi::rpc::detail
                                          "the connection closed before the " + requestLabel(head) + " was sent");
                 }
             }
-            waitForReply(state, connection, route.link, route.side, route.depth, reply, head);
+            // Client::get() takes at most 1 h, so the sum cannot overflow.
+            const Clock::time_point deadline =
+                (timeout == NoTimeout) ? Clock::time_point::max() : (Clock::now() + timeout);
+            return waitForReply(state, connection, route.link, route.side, route.depth, reply, head, deadline);
         }
         catch (...)
         {

@@ -85,6 +85,19 @@ namespace
             stopped_ = true;
         }
 
+        /// Waits for the server to exit with `exitCode`, as after a crash, and removes the shared objects of the
+        /// endpoint, which it can no longer remove itself.
+        void waitCrashed(const int exitCode)
+        {
+            const mpcabi::test::ProcessResult result = process_.waitForExit(processTimeout());
+            if ((!result.exited) || (result.exitCode != exitCode))
+            {
+                throw std::runtime_error{label_ + " did not exit with code " + std::to_string(exitCode)};
+            }
+            stopped_ = true;
+            mpcabi::test::unlinkSharedMemoryObjectsWithPrefix(endpoint_);
+        }
+
       private:
         /// Whether the server exited once a stop client asked it to.
         bool stopThroughAClient() noexcept
@@ -299,6 +312,45 @@ TEST(MultiprocessRpc, OnDisconnectFollowsAClientThatDied)
     EXPECT_TRUE(server.awaitDisconnect());
     EXPECT_TRUE(server.hooks.connected.load() != rpc::NoConnection);
     EXPECT_EQ(server.hooks.disconnected.load(), server.hooks.connected.load());
+}
+
+TEST(MultiprocessRpc, StandInReportsAServerThatDiedDuringTheCall)
+{
+    const std::string endpoint = endpointName("died");
+    PeerServerProcessGuard server{endpoint, "server", "client-stop", "server"};
+    rpc::Client client = rpc::connect(endpoint.c_str());
+    const auto crash =
+        client.get<int (*)(int) noexcept>("crashServer", [](const int value) noexcept { return -value; });
+    EXPECT_EQ(crash(5), -5);
+    EXPECT_TRUE(mpcabi::lastErrorCode() == mpcabi::LastErrorCode::Closed);
+    client.close();
+    // 37: crashServer() ends the server process during the call.
+    server.waitCrashed(37);
+    mpcabi::clearLastError();
+}
+
+TEST(MultiprocessRpc, TimeoutOfACallRacesWithTheDeathOfTheServer)
+{
+    const std::string endpoint = endpointName("timeout_died");
+    PeerServerProcessGuard server{endpoint, "server", "client-stop", "server"};
+    rpc::ConnectOptions options{};
+    // Linux then sees the death only after the timeout, which closes the connection while the watcher sleeps.
+    options.livenessPeriod = std::chrono::hours{1};
+    rpc::Client client = rpc::connect(endpoint.c_str(), options);
+    const auto crash = client.get<int (*)(int)>("crashServer", std::chrono::milliseconds{500});
+    const mpcabi::test::Thrown thrown = mpcabi::test::thrownBy([crash] { static_cast<void>(crash(5)); });
+    EXPECT_EQ(thrown.kind, mpcabi::test::ThrewTransportError);
+#if defined(_WIN32)
+    // Windows sees the death at once.
+    EXPECT_TRUE((thrown.code == static_cast<int>(mpcabi::LastErrorCode::Closed)) ||
+                (thrown.code == static_cast<int>(mpcabi::LastErrorCode::Timeout)));
+#else
+    EXPECT_EQ(thrown.code, static_cast<int>(mpcabi::LastErrorCode::Timeout));
+#endif
+    EXPECT_FALSE(client.isOpen());
+    client.close();
+    server.waitCrashed(37);
+    mpcabi::clearLastError();
 }
 
 TEST(MultiprocessRpc, NamespaceScopeClientLetsMainReturn)

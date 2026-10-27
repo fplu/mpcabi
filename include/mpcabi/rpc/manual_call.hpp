@@ -268,8 +268,8 @@ namespace mpcabi::rpc
         TEncoder encoder_;
     };
 
-    /// A ManualFunction whose failed calls record the failure as the last error and return
-    /// CallbackPolicy<TResult (*)(TParameters...) noexcept>::onFailure().
+    /// A ManualFunction whose failed calls record the failure as the last error and return what its stand-in returns,
+    /// else what a call through Client::get() returns.
     /// \par Thread safety
     /// Any thread may call it, also at once, when the encoder allows that.
     /// \par Lifetime
@@ -288,15 +288,19 @@ namespace mpcabi::rpc
             }
             catch (...)
             {
-                return detail::failureResult<TResult (*)(TParameters...) noexcept>(detail::recordFailure());
+                const LastErrorCode code = detail::recordFailure();
+                return detail::standInResult(standIn_, code, parameters...);
             }
         }
 
       private:
         friend class Client;
 
-        ManualFunction(std::weak_ptr<detail::ClientCore> core, const char* const name, TEncoder encoder)
-            : core_{std::move(core)}, name_{name}, encoder_{std::move(encoder)}
+        using Function = TResult (*)(TParameters...) noexcept;
+
+        ManualFunction(std::weak_ptr<detail::ClientCore> core, const char* const name, TEncoder encoder,
+                       const Function standIn)
+            : core_{std::move(core)}, name_{name}, encoder_{std::move(encoder)}, standIn_{standIn}
         {
         }
 
@@ -306,6 +310,9 @@ namespace mpcabi::rpc
         const char* name_;
 
         TEncoder encoder_;
+
+        /// Null for none.
+        Function standIn_;
     };
 
     template <typename T, typename TEncoder>
@@ -313,7 +320,24 @@ namespace mpcabi::rpc
     {
         static_assert(detail::IsFunctionPointer<T>, "getManual<T>() takes a function pointer type");
         const char* const interned = detail::internFunctionName(core_.get(), name);
-        return ManualFunction<T, TEncoder>{core_, interned, std::move(encoder)};
+        if constexpr (detail::FunctionTraits<T>::IsNoexcept)
+        {
+            return ManualFunction<T, TEncoder>{core_, interned, std::move(encoder), nullptr};
+        }
+        else
+        {
+            return ManualFunction<T, TEncoder>{core_, interned, std::move(encoder)};
+        }
+    }
+
+    template <typename T, typename TEncoder>
+    ManualFunction<T, TEncoder> Client::getManual(const char* const name, TEncoder encoder, const T standIn)
+    {
+        static_assert(detail::IsFunctionPointer<T>, "getManual<T>() takes a function pointer type");
+        static_assert(detail::FunctionTraits<T>::IsNoexcept,
+                      "a stand-in takes over the failed calls of a noexcept function pointer: declare T noexcept");
+        const char* const interned = detail::internFunctionName(core_.get(), name);
+        return ManualFunction<T, TEncoder>{core_, interned, std::move(encoder), standIn};
     }
 
     /// Inside a server function: the data at `address` in the arguments of its call, where the caller pushed it

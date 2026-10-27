@@ -17,8 +17,8 @@ The server gets the arguments as the facade wrote them ([trust model](../../SECU
 
 ## Build and run
 
-With mpcabi built into `build/start` as in [getting started](../../docs/getting-started.md#build-mpcabi), start the
-server from the root of the sources with an endpoint name:
+With mpcabi built into `build/start` as in [getting started](../../docs/getting-started.md#set-up), start the
+server from the root of the sources with an endpoint name, which it requires, unlike the other example servers:
 
 <!-- run: ci -->
 ```shell
@@ -32,6 +32,23 @@ once the client disconnected:
 ```shell
 ./build/start/bin/mpcabi_c_facade_client mpcabi.c_facade
 ```
+
+Start the server again before each other caller. The loader takes the full path of the library, on Linux
+`build/start/examples/c_facade/libmpcabi_c_facade.so`, and prints `2 + 3 = 5`:
+
+<!-- run: ci -->
+```shell
+./build/start/bin/mpcabi_c_facade_loader "$PWD/build/start/examples/c_facade/libmpcabi_c_facade.so" mpcabi.c_facade
+```
+
+facade.py prints `2 + 3 = 5, counted [1, 2, 3]`:
+
+<!-- run: ci -->
+```shell
+python3 examples/c_facade/facade.py build/start/examples/c_facade/libmpcabi_c_facade.so mpcabi.c_facade
+```
+
+On Windows, the library is `build\start\bin\mpcabi_c_facade.dll`.
 
 The tests `mpcabi_c_facade_client_tests`, `mpcabi_c_facade_loader_tests` and `mpcabi_c_facade_python_tests` run each
 caller against a server of its own.

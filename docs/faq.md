@@ -7,6 +7,16 @@
 No. It calls functions in another process on the same machine, through shared memory, and the arguments travel as
 their bytes, without a serialization format ([architecture](concepts/architecture.md)).
 
+## How does mpcabi differ from Boost.Interprocess or an RPC over a socket?
+
+<!-- test: MultiprocessSharedHeap.ExchangesRawPointersAllocatedByBothProcesses -->
+
+Boost.Interprocess gives processes shared memory and synchronization objects, but no calls; mpcabi calls functions, and
+its heap keeps plain `T*` where Boost.Interprocess uses offset pointers
+([why a fixed address](concepts/payload-model.md#why-a-fixed-address)). A socket RPC serializes each call into a
+message and can reach another machine; mpcabi stays on one machine and copies arguments as their bytes through shared
+memory, while data in its heap does not travel ([payload model](concepts/payload-model.md)).
+
 ## Is mpcabi a sandbox?
 
 <!-- test: RpcTraits.PointerArgumentsArriveRaw -->
@@ -34,8 +44,9 @@ C++ `Client`, serves C programs and Python's ctypes
 
 <!-- test: TransportControlBlock.RejectsAnotherProtocolVersionOrDataModel -->
 
-No. mpcabi builds for x86-64 only, and peers of different data models refuse each other at connect
-([platforms](reference/platforms.md)).
+No. Configure refuses a 32-bit target, so mpcabi runs only in 64-bit processes
+([platforms](reference/platforms.md#operating-systems-architectures-and-compilers)). As a second guard, connect and heap
+open refuse a peer whose pointer and `size_t` sizes or alignments differ from their own.
 
 ## Can one client serve several threads?
 
@@ -80,6 +91,18 @@ call of that client or later from any thread ([callbacks](guides/callbacks.md)).
 
 Yes: the same minor release, built with the same limits. Connect and heap open refuse a different protocol, heap
 layout or limit and name it ([compatibility](reference/compatibility.md)).
+
+## Does mpcabi install signal or exception handlers?
+
+<!-- test: SharedHeapFaultMapping.ReleaseKeepsANewerHandler -->
+
+Only for shared heaps. The first heap that a process creates or opens installs the process-wide
+[fault backend](concepts/fault-mapping.md#the-backends-and-choosing-one): a vectored exception handler on Windows, and on
+Linux a userfaultfd service thread or, with the signal backend, a SIGSEGV handler. The handlers serve only faults on
+heap memory and pass every other fault on. The backend goes once no heap or `FaultMappingGuard` holds it, except a
+SIGSEGV handler that another handler replaced, which stays in that one's chain
+([heap lifetime](concepts/fault-mapping.md#heap-lifetime)). Calls install none, and on POSIX mpcabi's own threads block
+asynchronous signals ([library threads](concepts/threading.md#library-threads)).
 
 ## Does mpcabi work in containers?
 

@@ -37,8 +37,8 @@ static int useHeap(const char* name)
     memcpy(text, "hello", sizeof "hello");
     const mpcabi_status freed = mpcabi_heap_free(heap, text);
     (void)mpcabi_heap_close(heap);
-    //! [heap]
     return (freed == mpcabi_status_ok) ? 0 : 1;
+    //! [heap]
 }
 
 int main(void)

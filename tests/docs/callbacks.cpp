@@ -44,8 +44,8 @@ namespace
         gWatcher = onStatus;
     }
 
-    // Runs on any thread of the server and waits for the handler. It calls a copy of the pointer outside the lock,
-    // which the release hooks take.
+    // Runs on any thread of the server and waits for the handler. It copies the pointer under the lock that the
+    // release hooks take, and calls the copy after releasing the lock.
     void report(const int percent, const char* const text)
     {
         OnStatus watcher = nullptr;

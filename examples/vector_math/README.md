@@ -22,7 +22,7 @@ The server gets ids, sizes and strings as the client wrote them, and checks them
 
 ## Build and run
 
-Build mpcabi into `build/start` as [getting started](../../docs/getting-started.md#build-mpcabi) does. From the root of
+Build mpcabi into `build/start` as [getting started](../../docs/getting-started.md#set-up) does. From the root of
 the sources, run the local client:
 
 <!-- run: ci -->
@@ -54,4 +54,4 @@ The server and the remote client take an endpoint and a heap name as arguments, 
 
 ## Read next
 
-[How to run a C library in another process](../../docs/guides/wrap-a-c-api.md) walks through this code.
+[How to run a library in another process](../../docs/guides/wrap-a-c-api.md) walks through this code.
