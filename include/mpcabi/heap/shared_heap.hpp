@@ -61,7 +61,7 @@ namespace mpcabi::heap
     /// \par Trust
     /// Every process that maps the heap can write all of it: mpcabi validates its own metadata, never the payloads
     /// ("SECURITY.md, Trust model").
-    /// \snippet migration.cpp heap
+    /// \snippet sharp_bits.cpp malloc-fix
     class SharedHeap final
     {
       public:

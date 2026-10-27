@@ -8,7 +8,6 @@ may change.
 | Version | Security fixes |
 |---|---|
 | 0.1.x | Yes |
-| The private releases before 0.1.0, up to 0.17.2 | No |
 
 ## Reporting a vulnerability
 

@@ -46,7 +46,6 @@ TRUST_PAGES = {
     "docs/getting-started.md",
     "docs/sharp-bits.md",
     "docs/faq.md",
-    "docs/migration.md",
     "docs/guides/wrap-a-c-api.md",
     "docs/guides/pass-buffers.md",
     "docs/guides/shared-heap.md",

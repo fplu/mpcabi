@@ -85,20 +85,19 @@ Windows 10 version 1803 or later and Linux, on x86-64 only; tested with MSVC 14.
 
 ## Performance
 
-Mean time of one call in microseconds, measured in the client; the last row counts calls per second. Both versions ran
-on one AMD Ryzen 7 5800X, 0.17.2 (the last private release) on 2026-10-06 and 0.1.0 on 2026-10-25: Windows 11 with
-MSVC 19.44, and WSL2 Ubuntu 24.04, kernel 6.6, with GCC 13.3 and the signal fault backend unless the column names
-userfaultfd.
+Mean time of one call in microseconds, measured in the client; the last row counts calls per second. 0.1.0 ran on one
+AMD Ryzen 7 5800X on 2026-10-25: Windows 11 with MSVC 19.44, and WSL2 Ubuntu 24.04, kernel 6.6, with GCC 13.3 and the
+signal fault backend unless the column names userfaultfd.
 
-| Case | Windows 0.17.2 | Windows 0.1.0 | Linux 0.17.2 | Linux 0.1.0 | Linux 0.1.0, userfaultfd |
-|---|---:|---:|---:|---:|---:|
-| `noop()` | 15527.29 | 7.22 | 1163.94 | 60.88 | 59.25 |
-| `add(int, int)` | 15375.08 | 10.33 | 1162.49 | 59.57 | 58.40 |
-| copy 32 KiB into the call | 15494.65 | 23.52 | 1167.53 | 69.98 | 64.80 |
-| sum 16 MiB in the shared heap | 15472.76 | 4179.99 | 2733.60 | 1803.10 | 1750.56 |
-| call with one nested callback | 45839.07 | 21.38 | 2310.32 | 118.53 | 118.29 |
-| connect and disconnect | 2400.91 | 386.57 | 1147.98 | 740.47 | 730.93 |
-| `add` from 8 threads with a connection each, calls/s | 655 | 526669 | 6421 | 827718 | 872787 |
+| Case | Windows | Linux | Linux, userfaultfd |
+|---|---:|---:|---:|
+| `noop()` | 7.22 | 60.88 | 59.25 |
+| `add(int, int)` | 10.33 | 59.57 | 58.40 |
+| copy 32 KiB into the call | 23.52 | 69.98 | 64.80 |
+| sum 16 MiB in the shared heap | 4179.99 | 1803.10 | 1750.56 |
+| call with one nested callback | 21.38 | 118.53 | 118.29 |
+| connect and disconnect | 386.57 | 740.47 | 730.93 |
+| `add` from 8 threads with a connection each, calls/s | 526669 | 827718 | 872787 |
 
 [benchmarks/README.md](benchmarks/README.md) has the other cases, the method and how to run them.
 

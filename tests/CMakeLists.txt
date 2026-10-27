@@ -86,29 +86,6 @@ target_include_directories(mpcabi_rpc_thread_tests PRIVATE ${CMAKE_CURRENT_SOURC
 mpcabi_add_library_test(mpcabi_rpc_alloc_tests rpc test_rpc_alloc.cpp)
 target_link_libraries(mpcabi_rpc_alloc_tests PRIVATE mpcabi::rpc)
 target_include_directories(mpcabi_rpc_alloc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-# get<T, TSlot>() must fail to compile with its static_assert. The build runs while ctest runs, which on Windows may
-# lack the compiler environment of the configure step, so the test carries it.
-if(NOT CMAKE_CROSSCOMPILING)
-    add_executable(mpcabi_rpc_tslot_removed EXCLUDE_FROM_ALL rpc_tslot_removed.cpp)
-    target_link_libraries(mpcabi_rpc_tslot_removed PRIVATE mpcabi::rpc)
-    # Kept out of compile_commands.json, whose files check-tidy lints.
-    set_target_properties(mpcabi_rpc_tslot_removed PROPERTIES EXPORT_COMPILE_COMMANDS OFF)
-    add_test(NAME mpcabi_rpc_tslot_tests
-             COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target mpcabi_rpc_tslot_removed --config $<CONFIG>)
-    set(MPCABI_BUILD_TEST_ENVIRONMENT "")
-    if(WIN32)
-        foreach(variable PATH INCLUDE LIB LIBPATH)
-            if(DEFINED ENV{${variable}})
-                string(REPLACE ";" "\;" value "$ENV{${variable}}")
-                list(APPEND MPCABI_BUILD_TEST_ENVIRONMENT "${variable}=${value}")
-            endif()
-        endforeach()
-    endif()
-    mpcabi_label_tests(rpc mpcabi_rpc_tslot_tests)
-    set_tests_properties(
-        mpcabi_rpc_tslot_tests
-        PROPERTIES PASS_REGULAR_EXPRESSION "TSlot was removed" ENVIRONMENT "${MPCABI_BUILD_TEST_ENVIRONMENT}")
-endif()
 
 set(MPCABI_HEAP_TEST_SOURCES test_heap.cpp test_heap_layout.cpp test_heap_mapping.cpp)
 if(NOT WIN32)
@@ -311,8 +288,8 @@ endif()
 
 # The code that pages and headers show, in tests/docs: C++ in one executable, C built as C99. The C++ snippets open
 # heaps, so they carry the heap label, which the tsan preset leaves out.
-mpcabi_add_library_test(mpcabi_doc_snippet_tests "docs;heap" docs/callbacks.cpp docs/defaults.cpp docs/migration.cpp
-                        docs/pass_buffers.cpp docs/permissions.cpp docs/sharp_bits.cpp)
+mpcabi_add_library_test(mpcabi_doc_snippet_tests "docs;heap" docs/callbacks.cpp docs/defaults.cpp docs/pass_buffers.cpp
+                        docs/permissions.cpp docs/sharp_bits.cpp)
 target_link_libraries(mpcabi_doc_snippet_tests PRIVATE mpcabi::rpc mpcabi::heap)
 add_executable(mpcabi_doc_c_snippet_tests docs/c_api.c)
 target_link_libraries(mpcabi_doc_c_snippet_tests PRIVATE mpcabi::heap)

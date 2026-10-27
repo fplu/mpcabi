@@ -42,7 +42,7 @@ when you change the heap or fault mapping. Run each suite once: no test needs a 
   `HeapLayoutVersion` in `include/mpcabi/heap/limits.hpp`; both get a line in the Compatibility paragraph of the
   CHANGELOG ([compatibility](docs/reference/compatibility.md)).
 - A change to the public API documents it in its header, updates in the same commit the pages that state the behavior,
-  and adds a CHANGELOG line under `[Unreleased]` and, when it breaks callers, migration notes.
+  and adds a CHANGELOG line under `[Unreleased]`.
 - A new message is lower case without a final period, and names the object: the endpoint, heap, function or option, and
   for a failed system call the call and its error number.
 

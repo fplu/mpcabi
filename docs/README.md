@@ -21,7 +21,6 @@ mpcabi calls functions in another process on the same machine, through shared me
 - [How to let other users and sessions connect](guides/permissions.md)
 - [How to use mpcabi from shared libraries and C facades](guides/shared-libraries.md)
 - [How to add mpcabi to a CMake project](guides/cmake-integration.md)
-- [How to migrate from 0.17 to 0.1.0](migration.md)
 
 ## Concepts
 

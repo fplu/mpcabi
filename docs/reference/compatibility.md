@@ -11,9 +11,6 @@ mpcabi follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) 
 
 The Compatibility paragraph of each minor release in the [CHANGELOG](../../CHANGELOG.md) names what changed.
 
-0.1.0 is the first public release. The private releases before it, up to 0.17.2, carry higher numbers; the
-[migration guide](../migration.md) covers moving from them.
-
 `find_package(mpcabi 0.1)` finds 0.1.x and no other minor release, and on Linux the soname of a shared mpcabi,
 `libmpcabi.so.0.1`, names the minor release too.
 

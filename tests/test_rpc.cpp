@@ -1,10 +1,9 @@
 // Copyright (c) fplu
 // SPDX-License-Identifier: MIT
 
-// The subjects of the 0.17.2 rpc unit tests on the rpc API: a full FunctionCollection, an endpoint in use, stack
-// sizes, reaped and concurrent clients, paired local functions, distinct registrations of one handler, stubs that
-// registrations reuse, nested calls from handlers, arguments larger than the stack, manual calls, the ABI marker and
-// concurrent stop requests.
+// The rpc API: a full FunctionCollection, an endpoint in use, stack sizes, reaped and concurrent clients, paired local
+// functions, distinct registrations of one handler, stubs that registrations reuse, nested calls from handlers,
+// arguments larger than the stack, manual calls, the ABI marker and concurrent stop requests.
 
 #include "support/transport_harness.hpp"
 

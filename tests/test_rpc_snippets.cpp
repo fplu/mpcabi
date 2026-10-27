@@ -6,11 +6,13 @@
 
 #include "support/transport_harness.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <mpcabi/last_error.hpp>
 #include <mpcabi/rpc.hpp>
 #include <string>
 
@@ -134,6 +136,32 @@ TEST(RpcSnippets, ServerAndClient)
     EXPECT_EQ(result, 5);
     server.requestStop();
     server.run();
+}
+
+TEST(RpcSnippets, Errors)
+{
+    const std::string endpoint = mpcabi::test::uniqueEndpoint("snippeterrors");
+    mpcabi::clearLastError();
+    //! [errors]
+    mpcabi::rpc::ConnectOptions options{};
+    options.handshakeTimeout = std::chrono::milliseconds{100};
+    try
+    {
+        mpcabi::rpc::Client client = mpcabi::rpc::connect(endpoint.c_str(), options);
+        std::printf("%d\n", client.get<int (*)(int, int)>("add")(40, 2));
+    }
+    catch (const mpcabi::rpc::RpcError& error)
+    {
+        // Branch on the code; the text may change in any release.
+        if (error.code() == mpcabi::LastErrorCode::Timeout)
+        {
+            std::fprintf(stderr, "no server: %s\n", error.what());
+        }
+    }
+    //! [errors]
+    // A thrown failure is also the thread's last error.
+    EXPECT_TRUE(mpcabi::lastErrorCode() == mpcabi::LastErrorCode::Timeout);
+    mpcabi::clearLastError();
 }
 
 TEST(RpcSnippets, TraitsAndPolicy)

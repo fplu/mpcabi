@@ -23,7 +23,7 @@ namespace mpcabi::rpc
 #endif
     /// Failure of an rpc entry point. Branch on code(); what() names the object and may change in any release. An
     /// entry point that runs out of memory throws RpcError (Exhausted).
-    /// \snippet migration.cpp errors
+    /// \snippet test_rpc_snippets.cpp errors
     class MPCABI_API RpcError : public std::runtime_error
     {
       public:

@@ -11,7 +11,6 @@
 | `mpcabi_rpc_tests` | `rpc` | `Stack`, `Rpc`, `RpcErrors`, `RpcTraits`, `RpcManualCalls`, `RpcTrampolines`, `RpcMetadata`, `RpcSnippets` and the other suites of the API in one process |
 | `mpcabi_rpc_thread_tests` | `rpc` | `RpcThreads`, `RpcCallbacks`, `RpcTeardown` |
 | `mpcabi_rpc_alloc_tests` | `rpc` | `RpcAlloc`, with a replaced global `operator new` |
-| `mpcabi_rpc_tslot_tests` | `rpc` | a build of the removed `get<T, TSlot>()`, which must fail with its `static_assert` |
 | `mpcabi_transport_tests` | `rpc`, `transport` | `TransportConnect`, `TransportCalls`, `TransportLifecycle`, `TransportListener`, `TransportValidation` and the other transport suites |
 | `mpcabi_transport_alloc_tests` | `rpc`, `transport` | `TransportAlloc`, with a replaced global `operator new` |
 | `mpcabi_transport_multiprocess_tests` | `rpc`, `transport`, `multiprocess` | `TransportMultiprocess`, with `mpcabi_transport_peer` |
@@ -31,9 +30,9 @@
 | `mpcabi_config_mismatch_tests`, `mpcabi_config_consumer_tests` | `config` | a conflicting limit macro stops a build; a consumer gets the limits of the installed mpcabi |
 | `mpcabi_package_version_tests` | `config` | the `find_package(mpcabi <version>)` requests that the package accepts; only with `MPCABI_INSTALL` |
 
-The Python tests and `mpcabi_docs_check` need uv, the two `config` builds and `mpcabi_rpc_tslot_tests` a build that is
-not cross-compiling. `scripts/ci/check-labels.sh <build>` fails when one of the labels above selects no test, or when
-`heap` or `c-abi` leaves out `mpcabi_negative_tests`.
+The Python tests and `mpcabi_docs_check` need uv, and the two `config` builds a build that is not cross-compiling.
+`scripts/ci/check-labels.sh <build>` fails when one of the labels above selects no test, or when `heap` or `c-abi`
+leaves out `mpcabi_negative_tests`.
 
 ## Timeouts
 

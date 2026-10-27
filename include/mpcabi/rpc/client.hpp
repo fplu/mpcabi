@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <cstddef>
 #include <memory>
 #include <mpcabi/config.hpp>
 #include <mpcabi/last_error.hpp>
@@ -23,16 +22,6 @@
 #include <mpcabi/rpc/traits.hpp>
 #include <type_traits>
 #include <utility>
-
-namespace mpcabi::rpc::detail
-{
-    MPCABI_BEGIN_NAMESPACE
-
-    template <std::size_t>
-    inline constexpr bool RemovedTemplateArgument = false;
-
-    MPCABI_END_NAMESPACE
-} // namespace mpcabi::rpc::detail
 
 namespace mpcabi::rpc
 {
@@ -172,15 +161,6 @@ namespace mpcabi::rpc
             using Canonical = typename detail::FunctionTraits<T>::Canonical;
             return detail::ThunkTable<T>::thunks[detail::bindTrampoline(detail::trampolinePool<Canonical>(),
                                                                         core_.get(), name)];
-        }
-
-        /// Removed: get<T>() gives each (connection, name) a trampoline of its own.
-        template <typename T, std::size_t TSlot>
-        T get(const char* const name)
-        {
-            static_assert(detail::RemovedTemplateArgument<TSlot>,
-                          "TSlot was removed: get<T>() gives each (connection, name) its own trampoline");
-            return get<T>(name);
         }
 
         /// A function of type `T` that calls the server's function `name` through `encoder`, which writes the

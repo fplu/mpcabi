@@ -228,7 +228,7 @@ endif()
 mpcabi_apply_warnings(mpcabi)
 mpcabi_apply_coverage(mpcabi)
 
-# The targets of the four former libraries, each now the whole library.
+# One target per component, each the whole library.
 foreach(component os thread rpc heap)
     add_library(mpcabi_${component} INTERFACE)
     add_library(mpcabi::${component} ALIAS mpcabi_${component})

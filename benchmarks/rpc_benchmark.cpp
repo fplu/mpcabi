@@ -133,7 +133,7 @@ namespace
 
         rpc::ServerOptions options{};
         options.callbackStubs = rpc::CallbackStubs{rpc::CallbackStubSet<Callback, 1U>{"bench.Callback"}};
-        // The stack size of the 0.17.2 baselines.
+        // The stack size that benchmarks/README.md states.
         options.stackBytes = 65536U;
         rpc::Server server{endpoint, functions, options};
         while (!gStopRequested.load(std::memory_order_acquire))

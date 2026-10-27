@@ -9,5 +9,5 @@
 - [ ] A test covers the change and fails without it.
 - [ ] Synchronization change: the review checklist of `docs/internals/synchronization.md` is answered above.
 - [ ] Wire or heap layout change: `ProtocolVersion` or `HeapLayoutVersion` raised, Compatibility line added.
-- [ ] Public API change: header comments, pages, a CHANGELOG line and, for a break, migration notes.
+- [ ] Public API change: header comments, pages and a CHANGELOG line.
 - [ ] `uv run scripts/check_docs.py` passes.

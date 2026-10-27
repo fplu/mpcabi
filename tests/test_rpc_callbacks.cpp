@@ -284,6 +284,16 @@ namespace
         gTickets.add(callback);
     }
 
+    std::mutex gRecordedMutex;
+    std::thread::id gRecordedThread{};
+
+    /// Records the server thread that runs it.
+    void recordThread()
+    {
+        const std::lock_guard<std::mutex> lock{gRecordedMutex};
+        gRecordedThread = std::this_thread::get_id();
+    }
+
     void keepClosed(const OnClosed callback)
     {
         gClosed.add(callback);
@@ -421,6 +431,7 @@ namespace
         rpc::FunctionCollection result{rpc::UseTypes<WideToken>{}};
         result.bind("fireTicket", &fireTicket);
         result.bind("keepTicket", &keepTicket);
+        result.bind("recordThread", &recordThread);
         result.bind("keepClosed", &keepClosed);
         result.bind("keepWide", &keepWide);
         result.bind("keepSides", &keepSides);
@@ -611,6 +622,41 @@ TEST(RpcCallbacks, KeptPointerRunsOnACallbackThreadInFiringOrder)
     }
     EXPECT_TRUE(seen[0].first != firing);
     EXPECT_TRUE(seen[0].first != std::this_thread::get_id());
+}
+
+TEST(RpcCallbacks, CallFromAKeptPointersHandlerRunsOnTheFiringThread)
+{
+    gTickets.clear();
+    const CallbackServer server{"cbrecord"};
+    rpc::Client client = rpc::connect(server.endpoint.c_str());
+    const auto remoteRecordThread = client.get<void (*)()>("recordThread");
+    const OnTicket callback =
+        client.registerCallback<OnTicket>("OnTicket",
+                                          [remoteRecordThread](rpc::CallbackCall&, const Ticket ticket)
+                                          {
+                                              remoteRecordThread();
+                                              return ticket.value;
+                                          });
+    client.get<void (*)(OnTicket)>("keepTicket")(callback);
+    ASSERT_EQ(gTickets.all().size(), 1U);
+    const OnTicket kept = gTickets.all()[0];
+    std::thread::id firing{};
+    std::int32_t result = 0;
+    {
+        // A thread of the server fires the kept pointer; the handler's call of recordThread() nests in that firing.
+        mpcabi::test::ThreadGroup group;
+        group.spawn(
+            [kept, &firing, &result]
+            {
+                firing = std::this_thread::get_id();
+                result = kept(Ticket{1});
+            });
+        group.joinAll();
+        mpcabi::test::expectNoWorkerFailure(group);
+    }
+    EXPECT_EQ(result, 1);
+    const std::lock_guard<std::mutex> lock{gRecordedMutex};
+    EXPECT_TRUE(gRecordedThread == firing);
 }
 
 TEST(RpcCallbacks, EachClientSeesOnlyItsOwnEvents)

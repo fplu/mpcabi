@@ -20,12 +20,6 @@ it. The section of a minor release starts with its Compatibility paragraph
 ([compatibility](../reference/compatibility.md#version-numbers)). At the end of the file, `[Unreleased]` compares from
 the new tag, and a definition for `[X.Y.Z]` points to its release.
 
-## Write the migration notes
-
-For a minor release that changes the API or a behavior that callers rely on, add each removed or changed name with its
-replacement, and each behavior change with what to check, to `docs/migration.md`, whose new code compiles in
-`tests/docs/migration.cpp`.
-
 ## Run the gates
 
 Every job of `ci.yml` passes on the release commit. A manual run of the release workflow on it (Actions, release, Run

@@ -32,8 +32,6 @@ of a failed system call ([system call](#system-call)).
   - the two sides spell the endpoint differently;
   - Windows: the server's objects are in another namespace or session; give `ConnectOptions::access` and
     `ServerOptions::access` the same `objectNamespace` ([permissions](guides/permissions.md#choose-the-namespace));
-  - the server is a private 0.17 release, whose listener has another name: upgrade every peer
-    ([migration](migration.md#before-you-start));
   - Linux: systemd-logind removed the server's objects when its user's last session ended (`RemoveIPC=yes`)
     ([how to corrupt](how-to-corrupt.md#removing-names-that-are-in-use)).
 - Access is denied (`errno 13`, or `error 5`): let the client's account open the server's objects
@@ -643,8 +641,7 @@ when you configure mpcabi ([limits](reference/limits.md)). The MSVC linker repor
 against mpcabi with different limits (`mpcabi_config`), and for a consumer built with another runtime library or
 configuration than mpcabi (`RuntimeLibrary`, `_ITERATOR_DEBUG_LEVEL`)
 ([CMake](guides/cmake-integration.md#match-the-msvc-runtime-and-debug-postfix)). A link line written by hand needs
-`-pthread`, and `-lrt` with glibc before 2.34 ([CMake](guides/cmake-integration.md#use-pkg-config)). A compile error
-that names a 0.17 interface, such as `TSlot was removed`, has a row in the [migration guide](migration.md).
+`-pthread`, and `-lrt` with glibc before 2.34 ([CMake](guides/cmake-integration.md#use-pkg-config)).
 
 <a id="static-assert"></a>
 
@@ -666,7 +663,6 @@ CallbackPolicy::onFailure must be noexcept
 CallbackStubSet<T, N> needs 1 <= N <= MPCABI_MAX_CALLBACK_SLOT_COUNT
 more CopyCString than MPCABI_MAX_CALLBACK_POINTER_COPY_COUNT
 CopyCString<I> needs parameter I of type char* or const char*
-TSlot was removed: get<T>() gives each (connection, name) its own trampoline
 TransferKind::Value copies bytes; specialize IpcTypeTraits for a type that is not trivially copyable
 unknown TransferKind
 a handle is a pointer
