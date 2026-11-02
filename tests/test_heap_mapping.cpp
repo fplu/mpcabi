@@ -396,11 +396,9 @@ TEST(SharedHeapMapping, ForgottenRangeStaysReserved)
 TEST(SharedHeapMapping, HeapCanBeCreatedAgainAtTheSameBase)
 {
     constexpr std::size_t reservedBytes = 4U * SegmentBytes;
-    void* base = nullptr;
-    {
-        mpcabi::os::VirtualAddressWindow probe = mpcabi::os::VirtualAddressWindow::reserve(reservedBytes, SegmentBytes);
-        base = probe.base();
-    }
+    // Not a window the system handed out and took back: its next mappings, such as a fault backend's thread, go there.
+    void* const base = mpcabi::test::freeHighBase(reservedBytes);
+    EXPECT_TRUE(base != nullptr);
     for (std::size_t round = 0U; round < 2U; ++round)
     {
         // Every round fails unless the previous heap gave back every placeholder or reservation of its window.

@@ -431,7 +431,6 @@ namespace
         rpc::FunctionCollection result{rpc::UseTypes<WideToken>{}};
         result.bind("fireTicket", &fireTicket);
         result.bind("keepTicket", &keepTicket);
-        result.bind("recordThread", &recordThread);
         result.bind("keepClosed", &keepClosed);
         result.bind("keepWide", &keepWide);
         result.bind("keepSides", &keepSides);
@@ -627,8 +626,15 @@ TEST(RpcCallbacks, KeptPointerRunsOnACallbackThreadInFiringOrder)
 TEST(RpcCallbacks, CallFromAKeptPointersHandlerRunsOnTheFiringThread)
 {
     gTickets.clear();
-    const CallbackServer server{"cbrecord"};
-    rpc::Client client = rpc::connect(server.endpoint.c_str());
+    // A server of its own: the shared shape binds MPCABI_MAX_FUNCTION_COUNT functions under the small-limits preset.
+    rpc::FunctionCollection recordFunctions{};
+    recordFunctions.bind("keepTicket", &keepTicket);
+    recordFunctions.bind("recordThread", &recordThread);
+    rpc::ServerOptions serverOptions{};
+    serverOptions.callbackStubs = rpc::CallbackStubs{rpc::CallbackStubSet<OnTicket, 4U>{"OnTicket"}};
+    const std::string endpoint = uniqueEndpoint("cbrecord");
+    const rpc::Server server{endpoint.c_str(), recordFunctions, serverOptions};
+    rpc::Client client = rpc::connect(endpoint.c_str());
     const auto remoteRecordThread = client.get<void (*)()>("recordThread");
     const OnTicket callback =
         client.registerCallback<OnTicket>("OnTicket",
