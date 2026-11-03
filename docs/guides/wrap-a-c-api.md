@@ -96,7 +96,7 @@ void shutdown() noexcept
 ```
 
 `Client::close()` must not run in a static destructor of a DLL
-([sharp bit 12](../sharp-bits.md#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)),
+([sharp bit 11](../sharp-bits.md#11-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)),
 hence the plain pointer.
 
 ## Pass handles as ids
@@ -214,7 +214,7 @@ wire::FileId id(const VectorFile file) noexcept
 ## Return statuses across processes
 
 What a server function throws reaches the client as `RemoteError`, whatever its type
-([sharp bit 6](../sharp-bits.md#6-exception-types-do-not-cross-processes)). Have each wire function return a status
+([sharp bit 5](../sharp-bits.md#5-exception-types-do-not-cross-processes)). Have each wire function return a status
 instead ([vector_math_wire.hpp](../../examples/vector_math/vector_math_wire.hpp)):
 
 <!-- snippet: examples/vector_math/vector_math_wire.hpp#status -->
@@ -303,10 +303,6 @@ struct FailureValue<vector_math::wire::Status>
 
 Specialize `FailureValue`, and the `IpcTypeTraits` below, in namespace `mpcabi::rpc`.
 
-A library whose prototypes the client keeps reports failures through them: through its own status type as above, or,
-when that type is a plain `int` or `long`, through a stand-in for each function
-([errors](../reference/errors.md#stand-ins)).
-
 Turn the statuses back into exceptions in the facade:
 
 <!-- snippet: examples/vector_math/vector_math_remote.cpp#check -->
@@ -344,6 +340,18 @@ void close_vector(const VectorFile file) noexcept
     }
 }
 ```
+
+## Give `get()` a stand-in or a timeout
+
+`get<T>(name)` takes two options, alone or both as `get<T>(name, timeout, standIn)`:
+
+- a stand-in, a function of the `noexcept` type `T` whose result a failed call returns, for a library that reports
+  errors through a plain `int` or `long` status or `errno` ([stand-ins](../reference/errors.md#stand-ins));
+- a timeout, from 1 ms to 1 h, past which a call fails with `Timeout` and closes the `Client`.
+
+`getManual()` takes a stand-in after the encoder. A `Client` binds each name and type with one set of options: a later
+`get()` with others throws `RpcError` (`InvalidArgument`). [How to handle errors](handle-errors.md) says what each
+failure means.
 
 ## Pass buffers
 

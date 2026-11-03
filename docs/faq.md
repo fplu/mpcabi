@@ -61,7 +61,7 @@ thread of its own, so the calls run at once ([threading](concepts/threading.md#t
 
 Calls in progress fail with `TransportError` (`Closed`), at once on Windows and on Linux within
 `ConnectOptions::livenessPeriod`, one second by default; their outcome is unknown
-([sharp bit 5](sharp-bits.md#5-a-transporterror-during-a-call-leaves-the-outcome-unknown)). Later calls fail at once.
+([handle errors](guides/handle-errors.md#handle-the-unknown-outcome-of-a-failed-call)). Later calls fail at once.
 
 ## Why is the first call slower?
 

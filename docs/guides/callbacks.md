@@ -119,7 +119,7 @@ onStatus.reset(); // also what the destructor does; the server's onCallbackRelea
 The reset waits for the handler's calls on other threads, so never reset a guard while holding a lock that the handler
 takes. `Client::close()` ends every registration. The server's `ServerOptions::onCallbackReleased` and `onDisconnect`
 report the pointers, and no registration gets one before the hook returns: forget them there, under the lock of
-`report()`, as [sharp bit 9](../sharp-bits.md#9-kept-pointers-can-reach-another-connection) shows.
+`report()`, as [sharp bit 8](../sharp-bits.md#8-kept-pointers-can-reach-another-connection) shows.
 
 ## Copy pointer arguments
 

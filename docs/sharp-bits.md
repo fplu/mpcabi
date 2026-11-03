@@ -5,16 +5,16 @@ fail on its way. The code comes from [tests/docs/sharp_bits.cpp](../tests/docs/s
 then those of the features that you use:
 
 - Every program: [1](#1-pointers-and-c-strings-are-not-copied) to
-  [7](#7-only-the-shape-of-a-signature-is-checked),
-  [9](#9-kept-pointers-can-reach-another-connection) and
-  [11](#11-each-calling-thread-takes-a-link-and-a-server-thread).
-- Callbacks: [8](#8-callbacks-run-on-other-threads) to
-  [10](#10-a-handler-that-calls-the-server-through-another-client-can-deadlock), and
-  [12](#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks).
-- Shared heaps: [14](#14-one-allocation-fits-in-one-segment-and-only-the-owner-grows-the-heap) and
-  [15](#15-system-calls-on-heap-memory-this-process-has-not-mapped-yet).
-- DLLs: [12](#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks).
-- `fork()`: [13](#13-fork-without-exec-while-connected-is-not-supported).
+  [6](#6-only-the-shape-of-a-signature-is-checked),
+  [8](#8-kept-pointers-can-reach-another-connection) and
+  [10](#10-each-calling-thread-takes-a-link-and-a-server-thread).
+- Callbacks: [7](#7-callbacks-run-on-other-threads) to
+  [9](#9-a-handler-that-calls-the-server-through-another-client-can-deadlock), and
+  [11](#11-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks).
+- Shared heaps: [13](#13-one-allocation-fits-in-one-segment-and-only-the-owner-grows-the-heap) and
+  [14](#14-system-calls-on-heap-memory-this-process-has-not-mapped-yet).
+- DLLs: [11](#11-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks).
+- `fork()`: [12](#12-fork-without-exec-while-connected-is-not-supported).
 
 ## 1. Pointers and C strings are not copied
 
@@ -148,7 +148,8 @@ client.get<void (*)()>("job")();
 
 By default a call has no time limit: the handshake timeout covers only connecting and the setup of a thread's link.
 Only the server's death or the connection's close ends the wait early; mpcabi notices a peer that died, not one that
-hangs. Give the pointer a timeout, from 1 ms to 1 h, when you get it ([threading](concepts/threading.md#timeouts)):
+hangs. Give the pointer a timeout, from 1 ms to 1 h, when you get it
+([handle errors](guides/handle-errors.md#give-a-call-a-timeout)):
 
 <!-- snippet: tests/docs/sharp_bits.cpp#wait-timeout -->
 ```cpp
@@ -179,57 +180,7 @@ The call then fails with `TransportError` (`Closed`):
 the connection closed during the <call of function>; its outcome is unknown
 ```
 
-## 5. A `TransportError` during a call leaves the outcome unknown
-
-<!-- test: DocSharpBits.CallThatFailedDuringItsRunMayHaveRun -->
-<!-- test: TransportMultiprocess.BlockedCallFailsWhenTheServerIsKilledAndNotReaped -->
-
-<!-- snippet: tests/docs/sharp_bits.cpp#unknown-trap -->
-```cpp
-try
-{
-    client.get<long long (*)(long long)>("deposit")(100);
-}
-catch (const rpc::TransportError&)
-{
-    // The first deposit may have happened: this one can count it twice.
-    client = rpc::connect(endpoint);
-    client.get<long long (*)(long long)>("deposit")(100);
-}
-```
-
-After the message of [sharp bit 4](#4-a-call-waits-without-a-timeout), the server function may have run in full, in
-part or not at all: it goes on after the client gave up, and a server that died may have died anywhere in it. Other
-messages say that it did not run, such as `the connection closed before the call of deposit was sent` and
-`the call of deposit was refused: the server is stopping`. Make a repeat harmless:
-
-<!-- snippet: tests/docs/sharp_bits.cpp#unknown-fix -->
-```cpp
-// The client numbers each request and repeats a failed one with its number; the server applies a number once.
-std::mutex gMutex;
-std::set<std::uint64_t> gApplied;
-long long gBalance = 0;
-
-long long deposit(const std::uint64_t request, const long long amount)
-{
-    const std::lock_guard<std::mutex> lock{gMutex};
-    if (gApplied.insert(request).second)
-    {
-        gBalance += amount;
-    }
-    return gBalance;
-}
-```
-
-<!-- snippet: tests/docs/sharp_bits.cpp#unknown-client -->
-```cpp
-// A repeat of request 7, as after a TransportError, returns the balance without adding 100 again.
-const auto deposit = client.get<long long (*)(std::uint64_t, long long)>("deposit");
-const long long first = deposit(7U, 100);
-const long long repeated = deposit(7U, 100);
-```
-
-## 6. Exception types do not cross processes
+## 5. Exception types do not cross processes
 
 <!-- test: DocSharpBits.ServerExceptionArrivesAsRemoteError -->
 <!-- test: RpcErrors.RemoteThrowCarriesItsText -->
@@ -279,7 +230,7 @@ Found find(const std::size_t index) noexcept
 }
 ```
 
-## 7. Only the shape of a signature is checked
+## 6. Only the shape of a signature is checked
 
 <!-- test: DocSharpBits.SignatureFingerprintIgnoresSignedness -->
 <!-- test: RpcFingerprints.IntAgainstFloatNamesTheFunction -->
@@ -310,7 +261,7 @@ functions.bind("half", static_cast<Half>(&half));
 
 The client then calls `client.get<Half>("half")`.
 
-## 8. Callbacks run on other threads
+## 7. Callbacks run on other threads
 
 <!-- test: DocSharpBits.HandlerRunsOnTheWaitingThreadOrOnAThreadOfTheClient -->
 <!-- test: RpcCallbacks.KeptPointerRunsOnACallbackThreadInFiringOrder -->
@@ -344,7 +295,7 @@ client.get<void (*)(Tick)>("tick_now")(tick.get()); // the handler runs on this 
 client.get<void (*)(Tick)>("keep")(tick.get());
 ```
 
-## 9. Kept pointers can reach another connection
+## 8. Kept pointers can reach another connection
 
 <!-- test: DocSharpBits.ReleasedStubReachesTheNextRegistration -->
 <!-- test: RpcTrampolines.PoolOfASignatureFillsUpAndReusesTheSlotFreedFirst -->
@@ -393,7 +344,7 @@ that client needs a new link, so a hook that waits for a lock that the firing th
 
 Drop the `get()` pointers of a `Client` when you close it.
 
-## 10. A handler that calls the server through another `Client` can deadlock
+## 9. A handler that calls the server through another `Client` can deadlock
 
 <!-- test: DocSharpBits.HandlerCallsTheServerThroughTheSameClient -->
 <!-- test: TransportNesting.NestedRequestRunsOnTheWaitingThread -->
@@ -443,9 +394,11 @@ client.get<void (*)(Notify)>("update")(notify.get());
 ```
 
 A server function that releases its locks before it calls back, as `report()` in the
-[callbacks guide](guides/callbacks.md#keep-it-and-fire-it-later) does, avoids this deadlock.
+[callbacks guide](guides/callbacks.md#keep-it-and-fire-it-later) does, avoids this deadlock. A timeout on `lookup` ends
+it by closing `other`; one on `update` does not, since a handler on the waiting thread is never cut short
+([threading](concepts/threading.md#timeouts)).
 
-## 11. Each calling thread takes a link and a server thread
+## 10. Each calling thread takes a link and a server thread
 
 <!-- test: DocSharpBits.LinkLimitHoldsUntilAThreadReleasesItsLink -->
 <!-- test: RpcThreads.LinkLimitHoldsUntilAThreadReleasesItsLink -->
@@ -468,7 +421,7 @@ The threads of a pool keep their links as long as they live
 client.releaseCurrentThread();
 ```
 
-## 12. Close clients and destroy servers outside `DllMain`, DLL static destructors and handler locks
+## 11. Close clients and destroy servers outside `DllMain`, DLL static destructors and handler locks
 
 <!-- test: DocSharpBits.CloseWaitsForARunningHandler -->
 <!-- test: RpcTeardown.NoHandlerCallStartsOnceUnregisterReturned -->
@@ -489,7 +442,7 @@ or stop during which a library thread must start waits forever. A `Client` at na
 after `main()` returns. Release the lock first, and close the clients of a DLL before it unloads
 ([shutdown](guides/shutdown.md#prepare-a-module-for-unloading)).
 
-## 13. `fork()` without exec while connected is not supported
+## 12. `fork()` without exec while connected is not supported
 
 <!-- test: DocSharpBits.ForkedChildCannotUseTheConnection -->
 <!-- test: TransportMultiprocess.ForkChildCannotUseTheParentsConnection -->
@@ -505,7 +458,7 @@ the connection was created before fork; it is not usable in this process
 The child cannot use the parent's heaps either. Fork before you connect or open a heap, or call `exec` in the child at
 once ([damage](how-to-corrupt.md#forking-a-process-that-uses-mpcabi)).
 
-## 14. One allocation fits in one segment, and only the owner grows the heap
+## 13. One allocation fits in one segment, and only the owner grows the heap
 
 <!-- test: DocSharpBits.MallocReturnsNullAndSaysWhy -->
 <!-- test: SharedHeapApi.OpenerCannotGrowAndSaysWhy -->
@@ -532,7 +485,7 @@ if (block == nullptr)
 }
 ```
 
-## 15. System calls on heap memory this process has not mapped yet
+## 14. System calls on heap memory this process has not mapped yet
 
 <!-- test: DocSharpBits.RefreshMapsTheSegmentsAddedSince -->
 <!-- test: SharedHeapFaultMapping.SystemCallsSucceedOnLazySegmentsAfterRefresh -->
@@ -554,6 +507,8 @@ if (!heap.refresh())
 
 ## Sharp bits covered in other pages
 
+- A call that failed with `TransportError` may have run in the server
+  ([handle errors](guides/handle-errors.md#handle-the-unknown-outcome-of-a-failed-call)).
 - A stop lets the calls in progress finish, so a server function that never returns keeps its server running, and one
   that runs nested in a callback on a thread of yours never returns from `~Server` or `run()`
   ([threading](concepts/threading.md#close-and-stop)).

@@ -139,6 +139,7 @@ cannot bind function "<function>": the pointer is null
 function "<function>" is bound already
 the timeout of function "<function>" is <number> ms; it must be between 1 ms and 1 h
 cannot bind function "<function>" with this timeout: this Client binds it with this signature and another timeout or none
+cannot bind function "<function>" with this stand-in: this Client binds it with this signature and another stand-in or none
 a callback type name must not be null and must be shorter than MPCABI_MAX_CALLBACK_TYPE_NAME_BYTES = <number> bytes
 <field> is <number> ms; it must be between 1 ms and 1 h
 <field> is <number> ms; it must be at most 1 h
@@ -162,7 +163,8 @@ mpcabi_heap_options.posix_mode is above 07777
 ```
 
 Change the value, or configure mpcabi with a larger limit ([limits](reference/limits.md)). A C options struct comes
-from `mpcabi_heap_options_init(&options, sizeof options)`.
+from `mpcabi_heap_options_init(&options, sizeof options)`. The `get()` calls of one function and signature on a
+`Client` give the same timeout and stand-in ([options](guides/wrap-a-c-api.md#give-get-a-stand-in-or-a-timeout)).
 
 <a id="signature-mismatch"></a>
 
@@ -177,7 +179,7 @@ function <function> has the signature fingerprint <hex>, the caller <hex>
 ```
 
 Declare each signature once, in a header that both sides include
-([sharp bit 7](sharp-bits.md#7-only-the-shape-of-a-signature-is-checked)). A registration fails in the same way, with
+([sharp bit 6](sharp-bits.md#6-only-the-shape-of-a-signature-is-checked)). A registration fails in the same way, with
 `CallbackError` (`ProtocolMismatch`), when the client's callback type differs from the server's:
 `callback type "<name>" has the signature fingerprint <hex> on the server, <hex> here`.
 
@@ -195,7 +197,7 @@ name. The two sides spell it differently, the server bound it after it started
 
 `RemoteError` (`Remote`): the server function, or the client's callback handler, threw. `<peer text>` is its
 `what()`, cut at 255 bytes, or `the handler threw an exception that is not a std::exception`. Return statuses across
-processes instead ([sharp bit 6](sharp-bits.md#6-exception-types-do-not-cross-processes)). A call also fails this way
+processes instead ([sharp bit 5](sharp-bits.md#5-exception-types-do-not-cross-processes)). A call also fails this way
 when the server cannot read its arguments:
 
 <!-- message -->
@@ -214,7 +216,7 @@ peers that declare their callback types differently ([callbacks](guides/callback
 
 `TransportError` (`Closed`): the connection closed while the call waited, because a thread closed the `Client` or the
 server process died. The server function may have run
-([sharp bit 5](sharp-bits.md#5-a-transporterror-during-a-call-leaves-the-outcome-unknown)). These come from a
+([handle errors](guides/handle-errors.md#handle-the-unknown-outcome-of-a-failed-call)). These come from a
 connection that closed, or a `Client` that is empty, before the call or the registration ran:
 
 <!-- message -->
@@ -241,7 +243,7 @@ the server of endpoint <endpoint> was started before fork; it is not usable in t
 ```
 
 Connect again, and get new function pointers from the new `Client`
-([sharp bit 9](sharp-bits.md#9-kept-pointers-can-reach-another-connection)).
+([sharp bit 8](sharp-bits.md#8-kept-pointers-can-reach-another-connection)).
 
 <a id="call-timeout"></a>
 
@@ -250,7 +252,7 @@ Connect again, and get new function pointers from the new `Client`
 `TransportError` (`Timeout`), or the last error of a `noexcept` pointer, with
 `; its outcome is unknown and the Client is closed` added: the call waited longer than the timeout that `get()` gave
 its pointer, and closed the `Client`. The server function runs on and may finish
-([sharp bit 5](sharp-bits.md#5-a-transporterror-during-a-call-leaves-the-outcome-unknown)); the other calls of the
+([handle errors](guides/handle-errors.md#handle-the-unknown-outcome-of-a-failed-call)); the other calls of the
 `Client` fail as after `close()`. Connect again. If the server is slow rather than hung, give the pointer a longer
 timeout ([threading](concepts/threading.md#timeouts)).
 
@@ -323,9 +325,9 @@ and `stats()` of the `Client` and the `Server` counts links and threads. Causes:
 - The server function, or the server process, never returns: a call has no timeout unless its function pointer has one
   ([sharp bit 4](sharp-bits.md#4-a-call-waits-without-a-timeout)).
 - A handler called the same server through a second `Client`
-  ([sharp bit 10](sharp-bits.md#10-a-handler-that-calls-the-server-through-another-client-can-deadlock)).
+  ([sharp bit 9](sharp-bits.md#9-a-handler-that-calls-the-server-through-another-client-can-deadlock)).
 - The thread that closes the `Client` holds a lock that a running handler takes
-  ([sharp bit 12](sharp-bits.md#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)).
+  ([sharp bit 11](sharp-bits.md#11-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)).
 - On Windows, a `thread_local` destructor closes a `Client` or stops a `Server` while a library thread must start
   ([threading](concepts/threading.md#close-and-stop)).
 - A server function that runs on a thread of yours, nested in a callback that this thread called, destroys its
@@ -371,7 +373,7 @@ callback type names "<name>" and "<other name>" have one type id
 Give each callback type one wire name and one `CopyCString` list, declared by one module
 ([callbacks](guides/callbacks.md#declare-the-type-in-the-shared-header)); rename one of two names that hash to one id.
 A stub that the server calls after its registration ended returns the policy value, with `Closed` and one of these as
-its last error ([sharp bit 9](sharp-bits.md#9-kept-pointers-can-reach-another-connection)):
+its last error ([sharp bit 8](sharp-bits.md#8-kept-pointers-can-reach-another-connection)):
 
 <!-- message -->
 ```text
@@ -535,7 +537,7 @@ name while this process opened it: open it again.
 
 ## Heap `malloc` returns null
 
-The last error says why, after `shared heap <name>: ` ([sharp bit 14](sharp-bits.md#14-one-allocation-fits-in-one-segment-and-only-the-owner-grows-the-heap)):
+The last error says why, after `shared heap <name>: ` ([sharp bit 13](sharp-bits.md#13-one-allocation-fits-in-one-segment-and-only-the-owner-grows-the-heap)):
 
 <!-- message -->
 ```text

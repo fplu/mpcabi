@@ -5,6 +5,10 @@ mpcabi calls functions in another process on the same machine, through shared me
 ## Start here
 
 - [Getting started](getting-started.md): how do I build mpcabi and call a function in another process?
+- [How to run a library in another process](guides/wrap-a-c-api.md): how do I move a library into another process
+  without changing its callers?
+- [How to pass large data through the shared heap](guides/shared-heap.md): how do I pass data without copying it?
+- [How to handle errors](guides/handle-errors.md): how does a failure reach my code, and how do I recover?
 - [Examples](../examples/README.md): which programs can I run, and what does each one show?
 - [Sharp bits](sharp-bits.md): which behaviors surprise C++ programmers new to mpcabi?
 - [Frequently asked questions](faq.md): is mpcabi a network RPC library, a sandbox, usable from C?
@@ -16,6 +20,7 @@ mpcabi calls functions in another process on the same machine, through shared me
 - [How to pass a buffer and get results back](guides/pass-buffers.md)
 - [How to pass large data through the shared heap](guides/shared-heap.md)
 - [How to receive callbacks from the server](guides/callbacks.md)
+- [How to handle errors](guides/handle-errors.md)
 - [How to stop a server and close a client](guides/shutdown.md)
 - [How to let other users and sessions connect](guides/permissions.md)
 - [How to use mpcabi from shared libraries and C facades](guides/shared-libraries.md)

@@ -23,7 +23,7 @@ looks up that binding. The limit thus bounds the `get()` pointers of one signatu
 its clients, and sets the code that each source file calling `get<T>()` compiles
 ([limits](../reference/limits.md#build-time-limits)). A closed `Client` frees its thunks. Once all were used, a new
 `get()` takes the oldest freed one, and a pointer kept past its `Client` then calls the new binding
-([sharp bit 9](../sharp-bits.md#9-kept-pointers-can-reach-another-connection)).
+([sharp bit 8](../sharp-bits.md#8-kept-pointers-can-reach-another-connection)).
 
 A callback stub goes the other way: a function of the server process that runs a client's handler. A
 `CallbackStubSet<T, N>` compiles `N` stubs of type `T`, and a registration binds a free one to its handler

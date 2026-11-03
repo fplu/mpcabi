@@ -34,7 +34,7 @@ set, `OsError` for a failed system call.
 
 An exception that a server function throws reaches the caller as `RemoteError` (`Remote`), whose message ends with the
 exception's text, cut at 255 bytes; its type stays in the server
-([sharp bit 6](../sharp-bits.md#6-exception-types-do-not-cross-processes)). When a client's callback handler throws,
+([sharp bit 5](../sharp-bits.md#5-exception-types-do-not-cross-processes)). When a client's callback handler throws,
 the server's call of the stub fails the same way, but a stub never throws: it returns the policy value with the last
 error `Remote`, as a call through a `noexcept` function pointer does on any failure.
 
@@ -54,9 +54,10 @@ first and says why.
 | a type that other functions also return, such as `int`, `long` (`HRESULT`) or `BOOL`, or through `errno` | a stand-in to each `get()` |
 | one result for every function of one pointer type | a [`CallbackPolicy`](#policy-customization) of the type |
 
-A call that failed during its run may have run ([sharp bit 5](../sharp-bits.md#5-a-transporterror-during-a-call-leaves-the-outcome-unknown)):
-report a status that its callers read as an unknown outcome, such as `EIO` or a status of its own, never one that says
-the call did nothing, such as `EINVAL`.
+A call that failed during its run may have run
+([handle errors](../guides/handle-errors.md#handle-the-unknown-outcome-of-a-failed-call)): report a status that its
+callers read as an unknown outcome, such as `EIO` or a status of its own, never one that says the call did nothing,
+such as `EINVAL`.
 
 ### FailureValue
 
@@ -152,7 +153,7 @@ return. After an exception, read `code()` and `what()` instead.
 | `OsError` | `mpcabi_status_os_error` | 6 | A system call failed; the message names the object, the call and the error number. | Check names, permissions and free shared memory ([troubleshooting](../troubleshooting.md#system-call)). |
 | `RuntimeError` | `mpcabi_status_runtime_error` | 7 | A failure that no other code describes, such as a call from a watcher thread or after the thread's mpcabi state ended. | Read the message, which states the rule ([troubleshooting](../troubleshooting.md)). |
 | `Abandoned` | `mpcabi_status_abandoned` | 8 | A process died while it held a heap in a state that could not be recovered, or the heap was retired. | Create the heap again ([shared heap](../guides/shared-heap.md#recreate-the-heap-after-its-owner-died)). |
-| `Closed` | `mpcabi_status_closed` | 9 | The peer died or closed the connection, the server is stopping, or this side closed the `Client`. | Connect again; repeat a call that was in progress only if running it twice is safe ([sharp bit 5](../sharp-bits.md#5-a-transporterror-during-a-call-leaves-the-outcome-unknown)). |
+| `Closed` | `mpcabi_status_closed` | 9 | The peer died or closed the connection, the server is stopping, or this side closed the `Client`. | Connect again; repeat a call that was in progress only if running it twice is safe ([handle errors](../guides/handle-errors.md#handle-the-unknown-outcome-of-a-failed-call)). |
 | `Remote` | `mpcabi_status_remote_error` | 10 | A server function or a callback handler threw; the message carries its text. | Return statuses across the boundary and rebuild exceptions ([wrap a library](../guides/wrap-a-c-api.md#return-statuses-across-processes)). |
 
 ## Policy customization

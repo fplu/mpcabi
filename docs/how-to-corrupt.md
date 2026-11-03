@@ -107,7 +107,7 @@ the userfaultfd backend, the child's heap windows lose their registration, so a 
 reads as zeros in the child, and what the child writes there reaches no other process.
 
 **Detection.** A call in the child fails with `TransportError` (`Closed`)
-([sharp bit 13](sharp-bits.md#13-fork-without-exec-while-connected-is-not-supported)).
+([sharp bit 12](sharp-bits.md#12-fork-without-exec-while-connected-is-not-supported)).
 
 **Prevention.** Fork before you connect or open a heap, or call `exec` in the child at once
 ([`posix_spawn(3)`](https://man7.org/linux/man-pages/man3/posix_spawn.3.html) does both).

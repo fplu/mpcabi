@@ -35,7 +35,7 @@ double average(const rpc::RemoteStackAddress<double> values)
 
 The two signatures differ, and the call still matches: the fingerprint of a manual call comes from the result type of
 `T` and the types passed to `invoke()`, here `double (*)(RemoteStackAddress<double>)`
-([sharp bit 7](../sharp-bits.md#7-only-the-shape-of-a-signature-is-checked)). The parameters of `T` only shape the
+([sharp bit 6](../sharp-bits.md#6-only-the-shape-of-a-signature-is-checked)). The parameters of `T` only shape the
 function that you call. `getManual()` returns a `ManualFunction`, an object that runs your encoder, so it cannot stand
 where a function pointer is expected.
 

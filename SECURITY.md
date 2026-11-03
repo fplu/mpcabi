@@ -84,7 +84,7 @@ The C API checks its own arguments: null handles and outputs, names, sizes and o
   taken ([damage](docs/how-to-corrupt.md#mapping-other-memory-into-a-heap-window)).
 - A server that keeps a callback pointer after its registration ended calls whichever client registers next, so one
   client's data can reach another client's handler
-  ([sharp bit 9](docs/sharp-bits.md#9-kept-pointers-can-reach-another-connection)).
+  ([sharp bit 8](docs/sharp-bits.md#8-kept-pointers-can-reach-another-connection)).
 
 [What damages a shared heap or a connection](docs/how-to-corrupt.md) lists what processes and the system can do
 outside the API.

@@ -9,7 +9,7 @@ the access go on. A pointer that the owner just allocated therefore works in eve
 `refresh()` maps the new segments ahead, and `malloc`, `calloc` and `free` map the ones they need.
 
 A system call that touches such memory runs in the kernel, where only userfaultfd in its privileged mode serves the
-fault ([sharp bit 15](../sharp-bits.md#15-system-calls-on-heap-memory-this-process-has-not-mapped-yet)). A touch of the
+fault ([sharp bit 14](../sharp-bits.md#14-system-calls-on-heap-memory-this-process-has-not-mapped-yet)). A touch of the
 window outside every segment faults like a wild pointer.
 
 ## The backends and choosing one

@@ -1,8 +1,8 @@
 // Copyright (c) fplu
 // SPDX-License-Identifier: MIT
 
-// The code of docs/sharp-bits.md, one test per section. A trap that would crash or hang compiles in a function that no
-// test calls.
+// The code of docs/sharp-bits.md, one test per section, and of the unknown outcome in docs/guides/handle-errors.md. A
+// trap that would crash or hang compiles in a function that no test calls.
 
 #include "../support/heap_fault_backend.hpp"
 #include "../support/transport_harness.hpp"

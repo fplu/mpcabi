@@ -148,7 +148,7 @@ registrations and closes its `Client` in `shutdown()` ([remote facade](wrap-a-c-
 
 Close the module's clients and destroy its servers before it unloads, outside `DllMain` and static destructors: both
 wait for library threads
-([sharp bit 12](../sharp-bits.md#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)).
+([sharp bit 11](../sharp-bits.md#11-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)).
 The function pointers that its `get()` calls returned and its callback handlers are code of the module, so nothing may
 call them once it is gone. The loader of the [C facade example](../../examples/c_facade) closes its handle, which waits
 for the connection's threads, before it unloads the library ([loader.c](../../examples/c_facade/loader.c)).

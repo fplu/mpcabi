@@ -38,7 +38,7 @@ new links of its connection wait.
 
 A request nests in a waiting call only through the connection of that call. A handler that calls the server through
 another `Client` reaches another server thread, which can wait for what the waiting server function holds
-([sharp bit 10](../sharp-bits.md#10-a-handler-that-calls-the-server-through-another-client-can-deadlock)). Nesting across
+([sharp bit 9](../sharp-bits.md#9-a-handler-that-calls-the-server-through-another-client-can-deadlock)). Nesting across
 servers works: a handler of server B's callback that calls server A, while its thread waits in an outer call to A, nests
 in that call. A call nested deeper than `MPCABI_MAX_FRAME_DEPTH`, 64 by default, fails with `RpcError` (`Exhausted`)
 before it is sent.
@@ -61,7 +61,7 @@ server threads of all connections. At the defaults, their call links can take ab
 
 The stubs of a callback type serve every connection of every `Server` in the process. A released stub goes to a new
 registration only once the server's release hook returned and every stub of the type was used, oldest released first
-([sharp bit 9](../sharp-bits.md#9-kept-pointers-can-reach-another-connection)). Unregistering waits until the
+([sharp bit 8](../sharp-bits.md#8-kept-pointers-can-reach-another-connection)). Unregistering waits until the
 handler's calls on other threads returned; inside the handler it returns at once, and the handler is destroyed when that
 call returns. Unregistrations reach the server through a queue of 256 entries per connection, and wait while it is full.
 
@@ -74,7 +74,7 @@ link before, within `ConnectOptions::handshakeTimeout`. A call that waits longer
 and closes its `Client`, as `close()` does, while the server function runs on
 ([sharp bit 4](../sharp-bits.md#4-a-call-waits-without-a-timeout)). That close waits for the handlers that run on the
 callback threads, so a thread that holds a lock such a handler takes must not make the call
-([sharp bit 12](../sharp-bits.md#12-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)).
+([sharp bit 11](../sharp-bits.md#11-close-clients-and-destroy-servers-outside-dllmain-dll-static-destructors-and-handler-locks)).
 
 A timeout closes the whole connection because a call cannot be taken back. The server function may still change the
 server's state or hold what other calls need, and its reply would arrive on a link that has moved on. Closing fails
@@ -122,5 +122,5 @@ an executable closes after `main()` returns.
 
 A child that `fork()` made without exec cannot use the connections and servers of its parent: a handler that fork runs
 in the child marks them unusable, and the child closes its copies of the parent's liveness tokens without releasing the
-parent's locks ([sharp bit 13](../sharp-bits.md#13-fork-without-exec-while-connected-is-not-supported)). A library
+parent's locks ([sharp bit 12](../sharp-bits.md#12-fork-without-exec-while-connected-is-not-supported)). A library
 thread whose start hook forks runs only its exit hook in the child.

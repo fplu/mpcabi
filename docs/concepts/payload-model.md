@@ -37,7 +37,7 @@ A server that does not trust its clients hands out ids from a table instead
 
 Each call carries a fingerprint of the shape of its signature, kinds included, which the server compares before it reads
 an argument; what the types mean is not in it
-([sharp bit 7](../sharp-bits.md#7-only-the-shape-of-a-signature-is-checked)).
+([sharp bit 6](../sharp-bits.md#6-only-the-shape-of-a-signature-is-checked)).
 
 ## Stack negotiation
 

@@ -160,7 +160,7 @@ std::size_t textLength(const mpcabi::heap::SharedHeap& heap, const char* const t
 
 A segment that the owner added after the receiver opened the heap is mapped on the first access from user code, but
 not by a system call: call `refresh()` before you pass heap memory to one
-([sharp bit 15](../sharp-bits.md#15-system-calls-on-heap-memory-this-process-has-not-mapped-yet)). A callback handler
+([sharp bit 14](../sharp-bits.md#14-system-calls-on-heap-memory-this-process-has-not-mapped-yet)). A callback handler
 checks a pointer with `CallbackCall::resolve()` ([callbacks](callbacks.md)).
 
 ## Free it

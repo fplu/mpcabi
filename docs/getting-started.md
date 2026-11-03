@@ -110,7 +110,7 @@ catch (const mpcabi::rpc::RpcError& error)
   Another type, such as `std::string`, fails to compile, and a pointer passes only its address
   ([pass a buffer](#pass-a-buffer)).
 - Give `get()` the signature that the server bound: the server checks only its shape
-  ([sharp bit 7](sharp-bits.md#7-only-the-shape-of-a-signature-is-checked)).
+  ([sharp bit 6](sharp-bits.md#6-only-the-shape-of-a-signature-is-checked)).
 - A failed call throws `RpcError` by default, also when the server dies
   ([handle a failure](#handle-a-failure-of-the-mpcabi-layer)).
 
@@ -250,7 +250,7 @@ for (int index = 0; index < 4; ++index)
 ```
 
 A block fits in one segment, and only the server adds segments
-([sharp bit 14](sharp-bits.md#14-one-allocation-fits-in-one-segment-and-only-the-owner-grows-the-heap)).
+([sharp bit 13](sharp-bits.md#13-one-allocation-fits-in-one-segment-and-only-the-owner-grows-the-heap)).
 
 The client calls `sum_in_heap`:
 
@@ -299,7 +299,7 @@ heap.free(block);
 A call can fail in mpcabi rather than in the function, as when the server dies and the call throws `TransportError`
 ([exceptions](reference/errors.md#exception-hierarchy)). A call through a `noexcept` pointer reports the failure
 instead, as the C API reports its own errors, and `mpcabi::lastErrorCode()` says why. A failed call may still have run
-in the server ([sharp bit 5](sharp-bits.md#5-a-transporterror-during-a-call-leaves-the-outcome-unknown)).
+in the server ([handle errors](guides/handle-errors.md#handle-the-unknown-outcome-of-a-failed-call)).
 
 ### Through the return value
 
@@ -489,7 +489,7 @@ std::printf("count to 3:%s\n", called.c_str());
 ```
 
 The handler runs on the calling thread, so it writes `called` without a lock. A server that keeps the pointer and
-calls it later runs the handler on a thread of the `Client` ([sharp bit 8](sharp-bits.md#8-callbacks-run-on-other-threads)).
+calls it later runs the handler on a thread of the `Client` ([sharp bit 7](sharp-bits.md#7-callbacks-run-on-other-threads)).
 
 ### Keep a C++ container in the heap
 
