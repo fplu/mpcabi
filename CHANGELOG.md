@@ -6,16 +6,6 @@ the API, the wire protocol and the heap layout ([compatibility](docs/reference/c
 
 ## [Unreleased]
 
-### Added
-
-- A failed call through a `noexcept` function pointer reports the failure through the C prototype's own convention.
-  `rpc::FailureValue<E>` gives an error type, an enum, a class or a pointer to one, the value that a failed call
-  returns and writes through each non-null `E*` parameter. `Client::get<T>(name, standIn)` and `getManual()` take a
-  stand-in of type `T`, whose result a failed call returns, for `int` statuses and `errno`.
-- `Client::get<T>(name, timeout)` and `get<T>(name, timeout, standIn)`: a timeout of 1 ms to 1 h for the calls through
-  one function pointer. A call that waits longer fails with `TransportError` (`Timeout`) and closes the `Client`; the
-  server function runs on. Without a timeout, a call still waits without a time limit.
-
 ## [0.1.0] - 2026-10-25
 
 The first public release.
@@ -31,6 +21,13 @@ limits.
   name.
 - `noexcept` function pointer types: a failed call returns `rpc::CallbackPolicy<T>::onFailure()` and sets the last
   error.
+- A failed call through a `noexcept` function pointer reports the failure through the C prototype's own convention.
+  `rpc::FailureValue<E>` gives an error type, an enum, a class or a pointer to one, the value that a failed call
+  returns and writes through each non-null `E*` parameter. `Client::get<T>(name, standIn)` and `getManual()` take a
+  stand-in of type `T`, whose result a failed call returns, for `int` statuses and `errno`.
+- `Client::get<T>(name, timeout)` and `get<T>(name, timeout, standIn)`: a timeout of 1 ms to 1 h for the calls through
+  one function pointer. A call that waits longer fails with `TransportError` (`Timeout`) and closes the `Client`; the
+  server function runs on. Without a timeout, a call still waits without a time limit.
 - A signature fingerprint in every call: the server refuses a call whose parameter count, transfer kinds, sizes,
   alignments, pointers or floating-point types differ from the bound function's, and names the function.
 - Callbacks that a server keeps and calls later from any thread: `rpc::CallbackStubSet` in
