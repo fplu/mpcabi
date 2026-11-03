@@ -928,8 +928,11 @@ TEST(SharedHeap, MoveAssignmentClosesTheReplacedHeapFirst)
     const std::string replacedName = heapName("move_replaced");
     const std::string movedName = heapName("move_moved");
     const std::size_t initialCount = mpcabi::heap::detail::registeredFaultMappedHeapCount();
+    // The replaced heaps take a base the system does not hand out, so no mapping it places fills the released window.
+    void* const highBase = mpcabi::test::freeHighBase(reservedBytes);
+    EXPECT_TRUE(highBase != nullptr);
 
-    mpcabi::heap::SharedHeap heap = mpcabi::test::ownedHeap(replacedName, reservedBytes, segmentBytes, 4U);
+    mpcabi::heap::SharedHeap heap = mpcabi::test::ownedHeap(replacedName, reservedBytes, segmentBytes, 4U, highBase);
     // Two segments, so the owner has more than one segment name to remove.
     EXPECT_TRUE(heap.malloc(6000U) != nullptr);
     EXPECT_TRUE(heap.malloc(6000U) != nullptr);
@@ -966,7 +969,8 @@ TEST(SharedHeap, MoveAssignmentClosesTheReplacedHeapFirst)
     EXPECT_TRUE(std::string{other.name()}.empty());
 
     // ServerHeap's move assignment closes its heap the same way.
-    mpcabi::heap::ServerHeap server{heapName("move_server_replaced"), reservedBytes, segmentBytes, 4U};
+    mpcabi::heap::ServerHeap server{heapName("move_server_replaced"), reservedBytes, segmentBytes, 4U,
+                                    mpcabi::test::atBase(highBase)};
     const std::string serverName = server.heap().name();
     void* const serverBase = server.heap().fixedBaseAddress();
     server = mpcabi::heap::ServerHeap{heapName("move_server_moved"), reservedBytes, segmentBytes, 4U};

@@ -658,22 +658,38 @@ TEST(SharedHeapMapping, OpenKeepsItsControlMappingOutOfTheWindow)
 
     // The published base is a range the operating system chose for a window of the heap's size and got back at once:
     // the next mapping it places itself, the opener's control mapping, goes there as well. The opener must still
-    // reserve its window there, so its control mapping cannot stay in that range.
-    void* published = nullptr;
-    {
-        mpcabi::os::VirtualAddressWindow probe = mpcabi::os::VirtualAddressWindow::reserve(reservedBytes, SegmentBytes);
-        published = probe.base();
-    }
+    // reserve its window there, so its control mapping cannot stay in that range. Another mapping, such as a
+    // sanitizer's, can take the range first now and then: that open fails with a window conflict and the test takes a
+    // new range, while an opener that kept its control mapping there would fail every attempt.
     mpcabi::heap::detail::HeapControlBlock& control = HeapTestAccess::control(owner.heap());
-    control.fixedBaseAddress = static_cast<std::uint64_t>(mpcabi::detail::addressFromPointer(published));
+    constexpr int attempts = 3;
+    bool opened = false;
+    for (int attempt = 0; (attempt < attempts) && !opened; ++attempt)
     {
-        const mpcabi::heap::ClientHeap client{name};
-        control.fixedBaseAddress = static_cast<std::uint64_t>(ownerBase);
-        EXPECT_TRUE(client.heap().fixedBaseAddress() == published);
-        EXPECT_EQ(readValue(mpcabi::detail::pointerFromAddress<const int>(
-                      mpcabi::detail::addressFromPointer(published) + valueOffset)),
-                  5150);
+        void* published = nullptr;
+        {
+            mpcabi::os::VirtualAddressWindow probe =
+                mpcabi::os::VirtualAddressWindow::reserve(reservedBytes, SegmentBytes);
+            published = probe.base();
+        }
+        control.fixedBaseAddress = static_cast<std::uint64_t>(mpcabi::detail::addressFromPointer(published));
+        try
+        {
+            const mpcabi::heap::ClientHeap client{name};
+            control.fixedBaseAddress = static_cast<std::uint64_t>(ownerBase);
+            EXPECT_TRUE(client.heap().fixedBaseAddress() == published);
+            EXPECT_EQ(readValue(mpcabi::detail::pointerFromAddress<const int>(
+                          mpcabi::detail::addressFromPointer(published) + valueOffset)),
+                      5150);
+            opened = true;
+        }
+        catch (const mpcabi::heap::HeapError& error)
+        {
+            control.fixedBaseAddress = static_cast<std::uint64_t>(ownerBase);
+            EXPECT_TRUE(mpcabi::test::isWindowConflict(error));
+        }
     }
+    EXPECT_TRUE(opened);
     control.fixedBaseAddress = static_cast<std::uint64_t>(ownerBase);
     owner.free(value);
     EXPECT_TRUE(owner.heap().checkInvariants());
