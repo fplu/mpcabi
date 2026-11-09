@@ -1076,10 +1076,15 @@ TEST(TransportCalls, StackSizeDoesNotChangeTheCostOfASmallCall)
     const auto inMicroseconds = [](const Clock::duration duration)
     { return std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(duration).count()); };
     // A load burst on a busy machine can slow the batches of one side, while a cost that grows with the stack size
-    // shows in every attempt; so the measurement is repeated up to three times before the test fails.
+    // shows in every attempt; so the measurement is repeated up to three times, half a second apart so that one burst
+    // does not span them, before the test fails.
     std::string measured;
     for (int attempt = 0; attempt < 3; ++attempt)
     {
+        if (attempt != 0)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds{500});
+        }
         Clock::duration smallBest = Clock::duration::max();
         Clock::duration largeBest = Clock::duration::max();
         // Batches alternate, so a load that comes and goes hits both sizes alike.
