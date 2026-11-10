@@ -1051,7 +1051,9 @@ TEST(TransportCalls, NoopCallsAreFastAndBlockedCallsCostNoCpu)
 
 TEST(TransportCalls, StackSizeDoesNotChangeTheCostOfASmallCall)
 {
-    // Only used bytes are copied, so a small call costs the same with the largest stacks.
+    // Only used bytes are copied, so a small call costs about the same with the largest stacks: copying even 1 MiB of
+    // a stack would add some 100 us to each call, 20 ms to a batch, while the wider spread of the largest stacks in
+    // memory costs a few microseconds a call on some virtual machines, such as the Windows runners of GitHub.
     rd::ServerSettings small{};
     small.stackBytes = rd::DefaultLinkStackBytes;
     rd::ServerSettings large{};
@@ -1094,7 +1096,7 @@ TEST(TransportCalls, StackSizeDoesNotChangeTheCostOfASmallCall)
             largeBest = std::min(largeBest, batch(*largeClient));
         }
         const double ratio = static_cast<double>(largeBest.count()) / static_cast<double>(smallBest.count());
-        if ((ratio < 1.5) || ((largeBest - smallBest) < std::chrono::milliseconds{1}))
+        if ((ratio < 1.5) || ((largeBest - smallBest) < std::chrono::milliseconds{20}))
         {
             return;
         }
