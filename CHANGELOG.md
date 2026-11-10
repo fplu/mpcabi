@@ -6,7 +6,7 @@ the API, the wire protocol and the heap layout ([compatibility](docs/reference/c
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-11-09
+## [0.1.0] - 2026-11-10
 
 The first public release.
 
