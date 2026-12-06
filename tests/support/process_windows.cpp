@@ -76,15 +76,15 @@ namespace mpcabi::test
     }
 
     ChildProcess::ChildProcess(const std::string_view executable, const std::vector<std::string>& arguments,
-                               const std::string& outputPath)
+                               const std::string& outputPath, const CapturedStreams streams)
         : nativeHandle_{0U}, completed_{false}
     {
         const std::string executablePath{executable};
         std::string commandLine = buildCommandLine(executablePath, arguments);
         STARTUPINFOA startupInfo{};
         startupInfo.cb = sizeof(startupInfo);
-        // The child inherits the output file and a duplicate of this process's stderr; a stderr handle it did not
-        // inherit would name another object there.
+        // The child inherits the output file, and for its stderr the same file or a duplicate of this process's
+        // stderr; a stderr handle it did not inherit would name another object there.
         HANDLE output = INVALID_HANDLE_VALUE;
         HANDLE error = nullptr;
         if (!outputPath.empty())
@@ -98,7 +98,7 @@ namespace mpcabi::test
             }
             // INVALID_HANDLE_VALUE is also the pseudo-handle of this process, which must not be duplicated.
             const HANDLE ownError = ::GetStdHandle(STD_ERROR_HANDLE);
-            if ((ownError == nullptr) || (ownError == INVALID_HANDLE_VALUE) ||
+            if ((streams == CapturedStreams::Output) && (ownError != nullptr) && (ownError != INVALID_HANDLE_VALUE) &&
                 (::DuplicateHandle(::GetCurrentProcess(), ownError, ::GetCurrentProcess(), &error, 0U, TRUE,
                                    DUPLICATE_SAME_ACCESS) == FALSE))
             {
@@ -106,7 +106,7 @@ namespace mpcabi::test
             }
             startupInfo.dwFlags = STARTF_USESTDHANDLES;
             startupInfo.hStdOutput = output;
-            startupInfo.hStdError = error;
+            startupInfo.hStdError = (streams == CapturedStreams::OutputAndErrors) ? output : error;
         }
         PROCESS_INFORMATION processInfo{};
         const BOOL created =

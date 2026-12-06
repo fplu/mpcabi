@@ -20,6 +20,13 @@ namespace mpcabi::test
         bool exited;
     };
 
+    /// What a child process writes to its output file.
+    enum class CapturedStreams : std::uint8_t
+    {
+        Output,
+        OutputAndErrors
+    };
+
     /// Owns one spawned child process for integration tests.
     class ChildProcess final
     {
@@ -27,9 +34,10 @@ namespace mpcabi::test
         /// Starts a child process with the supplied executable and arguments.
         ChildProcess(std::string_view executable, const std::vector<std::string>& arguments);
 
-        /// Starts a child process whose standard output goes to the file `outputPath`, created or truncated.
+        /// Starts a child process whose standard output, and its standard error with OutputAndErrors, go to the file
+        /// `outputPath`, created or truncated.
         ChildProcess(std::string_view executable, const std::vector<std::string>& arguments,
-                     const std::string& outputPath);
+                     const std::string& outputPath, CapturedStreams streams = CapturedStreams::Output);
 
         /// Starts a child process with an inline string-view argument list.
         ChildProcess(std::string_view executable, std::initializer_list<std::string_view> arguments);

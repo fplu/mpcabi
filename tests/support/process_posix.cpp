@@ -47,7 +47,7 @@ namespace mpcabi::test
     }
 
     ChildProcess::ChildProcess(const std::string_view executable, const std::vector<std::string>& arguments,
-                               const std::string& outputPath)
+                               const std::string& outputPath, const CapturedStreams streams)
         : nativeHandle_{0U}, completed_{false}
     {
         std::vector<std::string> argumentStorage{};
@@ -67,6 +67,7 @@ namespace mpcabi::test
         argv.push_back(nullptr);
         // Between fork and execv the child makes system calls only, on data prepared here.
         const char* const output = outputPath.empty() ? nullptr : outputPath.c_str();
+        const bool withErrors = streams == CapturedStreams::OutputAndErrors;
 
         const pid_t pid = ::fork();
         if (pid < 0)
@@ -78,7 +79,8 @@ namespace mpcabi::test
             if (output != nullptr)
             {
                 const int descriptor = ::open(output, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-                if ((descriptor < 0) || (::dup2(descriptor, STDOUT_FILENO) < 0))
+                if ((descriptor < 0) || (::dup2(descriptor, STDOUT_FILENO) < 0) ||
+                    (withErrors && (::dup2(descriptor, STDERR_FILENO) < 0)))
                 {
                     ::_exit(127);
                 }
