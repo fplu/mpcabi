@@ -29,7 +29,7 @@ jobs:
         run: |
           cmake -S . -B build/pages -G Ninja -DMPCABI_BUILD_DOCS=ON -DMPCABI_BUILD_TESTS=OFF -DMPCABI_BUILD_EXAMPLES=OFF
           cmake --build build/pages --target mpcabi_docs
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: build/pages/docs/api/html
 
